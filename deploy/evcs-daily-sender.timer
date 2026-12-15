@@ -1,0 +1,12 @@
+[Unit]
+Description=Check EVCS daily report queue every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:15
+OnStartupSec=20s
+AccuracySec=3s
+Persistent=true
+Unit=evcs-daily-sender.service
+
+[Install]
+WantedBy=timers.target

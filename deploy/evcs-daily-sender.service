@@ -1,0 +1,11 @@
+[Unit]
+Description=EVCS daily report single poll
+After=network-online.target agent-wechat-native.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/evcs-daily-sender/worker
+ExecStart=/usr/bin/python3 -B -E -s -X utf8 daily_worker.py
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=120

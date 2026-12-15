@@ -1,0 +1,14 @@
+[Unit]
+Description=EVCS redacted delivery status (read only by default)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/evcs-daily-sender/worker
+ExecStart=/usr/bin/python3 -B -E -s -X utf8 muse_bridge.py serve %h/.local/state/evcs-muse/bridge.json
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=default.target

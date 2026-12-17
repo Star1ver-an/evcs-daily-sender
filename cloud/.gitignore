@@ -1,0 +1,17 @@
+# Keep deployment state private even when this directory is copied to a separate project.
+/plan.toml*
+/runtime/
+*.json
+*.sqlite*
+*.db
+.env*
+*.env
+*login*.png
+*token*
+*secret*
+*.key
+*.pem
+*.log
+__pycache__/
+*.py[cod]
+.ruff_cache/

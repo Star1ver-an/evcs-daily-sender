@@ -1,41 +1,20 @@
-# 运营日报微信发送端
+# 微信群运营日报机器人
 
-把负责微信连接和回执查询的程序迁到一台常开设备。原有数据平台继续生成两站运营日报、检查补录、按营业日建任务并记录结果。新设备主动领取任务，无需安装整套数据平台，也无需复制数据库。
+**新部署请从 [技术架构与独立部署手册](cloud/README.md) 开始。** 当前版本沿用 2026 年 12 月 17 日核对过的同机部署架构。数据平台生成最终日报，独立服务核对数据、验证唯一接收群、写入发送记录并提交到微信。每天北京时间 07:00 处理昨天的日报。
 
-**新设备默认不能正式群发。** 当前仓库只含程序、部署模板、迁移说明、检查工具和合成测试。没有微信或平台凭据、登录数据、历史账本、真实日报或生产服务端源码。平台工程独立维护，接口基线为 `ed5ea18`。这里保留平台域名和两站标识，请保持仓库私有。
+| 目标 | 入口 |
+|---|---|
+| 在第二台服务器上独立部署 | [cloud/](cloud/) · [Compose 配置](cloud/compose.yaml) · [计划样例](cloud/plan.example) |
+| 使用自己的 JSON 数据或对接已有平台 | [接入与验收手册](cloud/README.md) · [样例生成器](cloud/app/example.py) |
+| 查阅定时、人工确认、监控和防重实现 | [应用源码](cloud/app/) · [运维工具](cloud/ops/) · [隔离测试](cloud/tests/) |
+| 维护早期跨设备方案 | [旧版说明](docs/LEGACY.md) · [旧版迁移](docs/MIGRATION.md) · [可选 Muse 巡检](docs/MUSE.md) |
 
-## 建议部署
-
-```text
-正式平台  ← HTTPS 领取和回传 →  常开 Linux 主机
-                              ├─ daily_worker.py 每分钟一次
-                              ├─ Agent-WeChat 只监听本机
-                              ├─ SQLite 本机投递凭证
-                              └─ 可选的状态接口 ← 受控 HTTPS ← Muse 定时巡检
-```
-
-- [迁移手册](docs/MIGRATION.md) 说明 Linux、Windows、专号重新绑定、切换和回退。
-- [Muse 试运行与巡检](docs/MUSE.md) 提供云电脑检查方法、两个权限分离的接口和可交给 Muse 的任务说明。
-- [投递与重查规则](docs/DELIVERY.md) 说明如何判断成功及何时停止重试。
-- [部署目录](deploy/) 提供 systemd 用户服务、Windows 任务安装器、可选反代配置。
-
-## 先做离线验收
-
-在仓库根目录执行。需要 Python 3.11 或更新版本，无须安装第三方 Python 包。Windows 可将 python3 换成 python。
+首次可在 Linux Docker 中离线验收。镜像首次拉取需要网络，测试进程没有外部网络且不挂载登录资料。
 
 ```sh
-python3 -B -m unittest discover -s worker
-python3 -B -m unittest discover -s tools
-python3 -B -X utf8 worker/bootstrap.py selftest
-python3 -B tools/muse_probe.py
+cd cloud
+docker compose --profile '*' config --quiet
+sh ops/test.sh
 ```
 
-前三条使用合成数据，不读取专号配置，也不会联网。最后一条检查系统条件，没装 wx 时会提示缺项。带 `--network` 才会向固定工作台接口发一次不带身份的空请求。
-
-## 运行边界
-
-- 日报日期按北京时间计算。默认推送时段为 08:30 至 09:00 前。正式任务必须是前一自然日，带服务器派发的任务编号、绑定群摘要和截止时间。
-- 生产入口为 `worker/daily_worker.py`。它会实际连接平台并领取任务，不能用它代替离线自测。旧版 `daily_sender.tick`、`report_reader.WorkbenchReader` 仅保留作协议测试和人工核对，无需给后台管理员凭据。
-- 不把微信本机服务、SQLite、工作台管理接口或私有配置暴露给 Muse。桥接默认只读，部署和凭据均独立于发送程序。
-- 测试、模拟和手动消息不计入正式定时送达。成功标准是匹配正式任务的微信服务端接受回执及平台结果确认，无法证明群成员已读。
-- 当前仅支持一个发送实例和一个核定群。换机时先停旧任务，再核对途中状态。请勿将两台机器同时置于正式发送状态。
+**默认关闭手动与定时实发。** 新实例需使用自己的专号、群和数据源。仅交接 `cloud/` 的已跟踪源码，运行目录不得进入 Git。不要把旧版 `worker/`、`deploy/` 定时器与同机方案同时启用。

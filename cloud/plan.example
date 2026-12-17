@@ -1,0 +1,16 @@
+# 这是已过期的离线样例，部署时复制为 plan.toml，再填写本地值。
+# first_day 和 last_day 是日报营业日。例如第一份要在 6 月 1 日发，则 first_day 填 5 月 31 日。
+account = "evcs-trial"
+room = "演练群"
+first_day = 2026-12-15
+last_day = 2026-12-17
+source = "files"    # files 或 platform
+scheduled = false
+manual = false
+
+# 数组顺序必须与数据源一致。仅明确允许的空站可以从正文省略。
+stations = [
+  { id = "A01", name = "东区", omit_if_empty = false },
+  { id = "B02", name = "西区", omit_if_empty = false },
+  { id = "C03", name = "南区", omit_if_empty = true }
+]

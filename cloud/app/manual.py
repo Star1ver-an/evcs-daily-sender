@@ -37,6 +37,7 @@ def reserved(now, day):
 
 
 HASH = re.compile(r"[a-f0-9]{64}")
+MAX_ATTEMPT = 999_999_999
 
 
 def require(ok):
@@ -63,15 +64,18 @@ def clock():
     return datetime.now(BEIJING)
 
 
-def allowed(now, day, expires):
-    remaining = expires - int(now.timestamp() * 1000)
+def available(now, day):
     return (
         PLAN.manual
         and PLAN.start <= now
         and (PLAN.end is None or now < PLAN.end)
         and day < now.date()
-        and 0 < remaining <= 310000
     )
+
+
+def allowed(now, day, expires):
+    remaining = expires - int(now.timestamp() * 1000)
+    return available(now, day) and 0 < remaining <= 310000
 
 
 def parse(data):
@@ -82,18 +86,39 @@ def parse(data):
         and b"\r" not in data
     )
     request = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
-    require(type(request) is dict and set(request) == {"date", "hash", "expires"})
+    require(type(request) is dict and type(request.get("date")) is str)
     day = date.fromisoformat(request["date"])
+    require(day.isoformat() == request["date"])
+    if set(request) == {"action", "date"} and request["action"] == "inspect":
+        return day, None, None, None
+    attempt = request.get("attempt", 1)
+    fields = {"date", "hash", "expires"}
+    if "attempt" in request:
+        require(PLAN.continuous and type(attempt) is int and 2 <= attempt <= MAX_ATTEMPT)
+        fields.add("attempt")
     require(
-        day.isoformat() == request["date"]
+        set(request) == fields
         and type(request["expires"]) is int
+        and type(request["hash"]) is str
         and HASH.fullmatch(request["hash"])
     )
-    return day, request["hash"], request["expires"]
+    return day, request["hash"], request["expires"], attempt
 
 
-def key_for(day, target):
-    return f"evcs:daily:{day.isoformat()}:{target}"
+def key_for(day, target, attempt=1):
+    require(type(attempt) is int and 1 <= attempt <= MAX_ATTEMPT)
+    base = f"evcs:daily:{day.isoformat()}:{target}"
+    return base if attempt == 1 else f"{base}:repeat:{attempt}"
+
+
+def attempt_for(key, base):
+    if key == base:
+        return 1
+    if key.startswith(base + ":repeat:"):
+        suffix = key[len(base + ":repeat:") :]
+        if re.fullmatch(r"[1-9][0-9]{0,8}", suffix) and int(suffix) >= 2:
+            return int(suffix)
+    return None
 
 
 class ManualHub(AgentWechat):
@@ -137,10 +162,10 @@ class ManualHub(AgentWechat):
     def send_text(self, text, key, *, valid):
         if not self.permit:
             raise AgentWechatError("locked")
-        day, expected, authorized = self.permit
+        day, expected, authorized, attempt = self.permit
         if (
             valid is not authorized
-            or key != key_for(day, self.binding_hash())
+            or key != key_for(day, self.binding_hash(), attempt)
             or digest(text) != expected
             or not text.startswith(f"{day.month}月{day.day}日运营日报\n")
             or not valid()
@@ -166,6 +191,9 @@ def scheduled(path, key):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
+        require(not db.execute(
+            "SELECT 1 FROM deliveries WHERE business_key GLOB ? LIMIT 1", (key + ":*",)
+        ).fetchone())
         return db.execute(
             "SELECT status,content_hash,receipt FROM deliveries WHERE business_key=?", (key,)
         ).fetchone()
@@ -205,19 +233,58 @@ class Bridge:
             row = self.journal.read(key)
         return state(row, expected)
 
+    def history(self, base):
+        # A scheduled or a manual first delivery, followed by contiguous, manual-only repeats.
+        # Read the full day, independently of the observer's bounded history projection.
+        auto = scheduled(self.outbox, base)
+        rows = [auto] if auto else []
+        for key, status, content, receipt in self.journal.db.execute(
+            """SELECT business_key,status,content_hash,receipt FROM deliveries
+            WHERE business_key=? OR business_key GLOB ? ORDER BY length(business_key),business_key""",
+            (base, base + ":*"),
+        ):
+            require(attempt_for(key, base) == len(rows) + 1)
+            rows.append((status, content, receipt))
+        require(all(state(row, row[1]) == "accepted" for row in rows[:-1]))
+        return auto, rows
+
+    def inspect(self, day, now):
+        # Preview is read-only: do not reconcile, touch the journal or fetch a message.
+        if not PLAN.continuous or not available(now, day) or now.timestamp() >= self.hub.expiry:
+            return {"state": "blocked", "attempt": 0}
+        try:
+            _, rows = self.history(key_for(day, self.hub.binding_hash()))
+        except (OSError, sqlite3.Error, ValueError):
+            return {"state": "uncertain", "attempt": 0}
+        status = state(rows[-1], rows[-1][1]) if rows else "new"
+        if reserved(now, day):
+            status = "reserved"
+        return {"state": status, "attempt": len(rows)}
+
     def confirm(self, data):
-        day, expected, expires = parse(data)
+        day, expected, expires, attempt = parse(data)
         now = clock()
+        if attempt is None:
+            return self.inspect(day, now)
         require(allowed(now, day, expires))
         if reserved(now, day):
             return "reserved"
-        key = key_for(day, self.hub.binding_hash())
-        auto = scheduled(self.outbox, key)
-        manual = self.journal.read(key)
-        if auto:
-            return "uncertain" if manual else state(auto, expected)
-        if manual:
+        target = self.hub.binding_hash()
+        base = key_for(day, target)
+        key = key_for(day, target, attempt)
+        try:
+            auto, rows = self.history(base)
+        except ValueError:
+            return "uncertain"
+        if attempt <= len(rows):
+            if attempt == 1 and auto:
+                return state(auto, expected)
             return self.original(key, expected)
+        require(attempt == len(rows) + 1)
+        if rows:
+            previous = state(rows[-1], rows[-1][1])
+            if previous != "accepted":
+                return previous
 
         report = read_snapshot(day, preview=True)
         candidate = review(report, day, preview=True)
@@ -228,16 +295,19 @@ class Bridge:
 
         def valid():
             now = clock()
+            current_auto, current = self.history(base)
             return (
                 allowed(now, day, expires)
                 and not reserved(now, day)
                 and now.timestamp() < self.hub.expiry
                 and abs(now.timestamp() * 1000 - report["asOfMs"]) <= 90000
-                and scheduled(self.outbox, key) is None
+                and current_auto == auto
+                and current[: attempt - 1] == rows
+                and len(current) <= attempt
             )
 
         require(valid())
-        self.hub.permit = day, expected, valid
+        self.hub.permit = day, expected, valid, attempt
         try:
             self.journal.submit_once(self.hub, key, text, valid)
         except AgentWechatError:
@@ -261,8 +331,12 @@ class Bridge:
         ).fetchone()
         if row:
             self.cursor, content = row
-            day = date.fromisoformat(self.cursor.split(":")[2])
-            if self.cursor == key_for(day, self.hub.binding_hash()) and day < now.date():
+            try:
+                day = date.fromisoformat(self.cursor.split(":")[2])
+            except (IndexError, ValueError):
+                return
+            attempt = attempt_for(self.cursor, key_for(day, self.hub.binding_hash()))
+            if attempt and day < now.date():
                 self.original(self.cursor, content)
 
 
@@ -291,7 +365,8 @@ def handle(conn, bridge):
         result = "blocked"
     try:
         conn.settimeout(1)
-        conn.sendall((json.dumps({"state": result}, separators=(",", ":")) + "\n").encode("ascii"))
+        payload = result if isinstance(result, dict) else {"state": result}
+        conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("ascii"))
     except OSError:
         pass
 

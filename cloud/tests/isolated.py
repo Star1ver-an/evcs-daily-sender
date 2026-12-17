@@ -127,12 +127,14 @@ def run():
         def do_POST(self):
             assert self.path == "/v1/accounts/" + PLAN.account + "/sends"
             assert self.headers["Authorization"] == "Bearer mock-binding"
-            assert self.headers["Idempotency-Key"] == f"evcs:daily:{earlier}:{target}"
+            attempt = len(posts) + 1
+            suffix = f":repeat:{attempt}" if attempt > 1 else ""
+            assert self.headers["Idempotency-Key"] == f"evcs:daily:{earlier}:{target}{suffix}"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert data == dict(text=report["text"], threadId=thread)
-            posts.append(1)
+            posts.append(attempt)
             self.emit(
-                dict(accountId=PLAN.account, destination=thread, state="accepted", id="fake"), 202
+                dict(accountId=PLAN.account, destination=thread, state="accepted", id=f"fake-{attempt}"), 202
             )
 
     def probe(script, *args):
@@ -183,15 +185,32 @@ with socket.socket(socket.AF_UNIX) as link:
     link.shutdown(socket.SHUT_WR)
     print(link.recv(512).decode())
 """
+            def call(payload):
+                return json.loads(request_uid(1000, "-c", code, json.dumps(payload)))
+
+            lookup = {"action": "inspect", "date": str(earlier)}
+            if long_run:
+                assert call(lookup) == {"state": "new", "attempt": 0} and not posts
             for _ in range(2):
-                assert json.loads(request_uid(1000, "-c", code, json.dumps(frame))) == {
-                    "state": "accepted"
-                }
+                assert call(frame) == {"state": "accepted"}
             assert posts == [1]
             assert observe()["jobs"][0]["state"] == "accepted"
+            if long_run:
+                for attempt in (2, 3):
+                    assert call(lookup) == {"state": "accepted", "attempt": attempt - 1}
+                    assert len(posts) == attempt - 1
+                    for _ in range(2):
+                        assert call(frame | {"attempt": attempt}) == {"state": "accepted"}
+                    assert len(posts) == attempt
+                assert call(lookup) == {"state": "accepted", "attempt": 3}
+                assert call(frame | {"attempt": 5}) == {"state": "blocked"}
+                assert posts == [1, 2, 3]
+                latest = observe()
+                assert sorted(j.get("attempt", 1) for j in latest["jobs"]) == [1, 2, 3]
+                assert all(j["state"] == "accepted" for j in latest["jobs"])
             server.shutdown()
         print(
-            "PASS: fake loopback Hub, observer, read-only check, manual socket, one mock POST for two confirmations",
+            "PASS: fake loopback Hub, observer, read-only check, manual socket, one POST per confirmed attempt",
             ("continuous" if long_run else "fixed"),
         )
     finally:

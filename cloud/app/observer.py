@@ -185,11 +185,23 @@ def validate_job(j, sampled):
     if "legacy" in j:
         keys.add("legacy")
         require(j["legacy"] is True and j["kind"] == "manual" and j["state"] == "accepted")
+    elif "attempt" in j:
+        keys.add("attempt")
+        require(j["kind"] == "manual")
+        require(type(j["attempt"]) is int and 2 <= j["attempt"] <= 999_999_999)
     require(set(j) == keys)
     require(j["state"] in JOB_STATES and j["kind"] in ("manual", "scheduled") and day(j["date"]))
     require(stamp(j["createdMs"]) <= stamp(j["updatedMs"]) <= sampled)
     require(j["receiptVerified"] is False)
     require(j["state"] != "missed" or j["kind"] == "scheduled")
+
+
+def job_identity(j):
+    return j["kind"], j["date"], j.get("attempt", 1)
+
+
+def job_recency(j):
+    return j["updatedMs"], j.get("attempt", 1)
 
 
 def read_history(path, now):
@@ -224,7 +236,7 @@ def load_previous(path, target, now):
     seen = set()
     for j in prev["jobs"]:
         validate_job(j, sampled)
-        ident = j["kind"], j["date"], j.get("legacy", False)
+        ident = job_identity(j), j.get("legacy", False)
         require(ident not in seen)
         seen.add(ident)
     for a in prev["alerts"]:
@@ -250,7 +262,11 @@ def read_ledger(path, kind, target, now):
             tick = (min(t * 1000, now), state)
         # Sort scheduled jobs by their ISO business day so an old receipt update
         # cannot displace a day in the active 90-day window.
-        order = "business_key DESC" if kind == "scheduled" else "updated DESC, business_key DESC"
+        # Manual keys have a fixed-length base. Sort equal-second repeats by numeric
+        # suffix length first, so attempt 10 is not dropped ahead of attempt 9.
+        order = "business_key DESC" if kind == "scheduled" else (
+            "updated DESC, length(business_key) DESC, business_key DESC"
+        )
         rows = db.execute(
             "SELECT business_key, status, created, updated, receipt, content_hash "
             "FROM deliveries ORDER BY " + order + " LIMIT 100"
@@ -258,8 +274,11 @@ def read_ledger(path, kind, target, now):
     jobs = {}
     for key, state, created, updated, ref, content_hash in rows:
         require(type(key) is str)
-        prefix, channel, d, proof = key.split(":")
+        prefix, channel, d, proof, *suffix = key.split(":")
         require(prefix == "evcs" and channel == "daily" and proof == target and day(d))
+        if suffix:
+            require(kind == "manual" and len(suffix) == 2 and suffix[0] == "repeat")
+            require(re.fullmatch(r"[1-9][0-9]{0,8}", suffix[1]) and int(suffix[1]) >= 2)
         require(
             state
             in (
@@ -294,8 +313,7 @@ def read_ledger(path, kind, target, now):
                 if state == "needs_review" or now - created * 1000 > EXPIRE_MS
                 else "pending"
             )
-        require((kind, d) not in jobs)
-        jobs[kind, d] = dict(
+        job = dict(
             date=d,
             kind=kind,
             state=state,
@@ -303,6 +321,11 @@ def read_ledger(path, kind, target, now):
             updatedMs=min(updated * 1000, now),
             receiptVerified=False,
         )
+        if suffix:
+            job["attempt"] = int(suffix[1])
+        ident = job_identity(job)
+        require(ident not in jobs)
+        jobs[ident] = job
     return tick, jobs
 
 
@@ -413,7 +436,7 @@ class Observer:
         except SOURCE_ERROR:
             issues.add(("ledger", None))
         jobs = {
-            (j["kind"], j["date"]): j
+            job_identity(j): j
             for j in old.get("jobs", ())
             if not j.get("legacy") and (j["state"] != "missed" or j["date"] in self.windows)
         }
@@ -471,8 +494,8 @@ class Observer:
         if tick and PLAN.scheduled:
             for d, start in self.windows.items():
                 end = start + WINDOW_MS
-                if now >= end and ("scheduled", d) not in jobs:
-                    jobs["scheduled", d] = dict(
+                if now >= end and ("scheduled", d, 1) not in jobs:
+                    jobs["scheduled", d, 1] = dict(
                         date=d,
                         kind="scheduled",
                         state="missed",
@@ -483,12 +506,13 @@ class Observer:
         # Keep current scheduled attempts in view even when old or manual jobs are numerous.
         ordered = sorted(
             jobs.values(),
-            key=lambda j: (j["kind"] == "scheduled" and j["date"] in self.windows, j["updatedMs"]),
+            key=lambda j: (j["kind"] == "scheduled" and j["date"] in self.windows, job_recency(j)),
             reverse=True,
         )[: 100 - len(self.migrated)]
         ordered.extend(self.migrated)
-        ordered.sort(key=lambda j: j["updatedMs"], reverse=True)
-        for j in ordered:
+        ordered.sort(key=job_recency, reverse=True)
+        # The display cap must not clear a known failure in the monitored ledgers.
+        for j in jobs.values():
             if j["state"] in ("missed", "failed", "uncertain"):
                 issues.add((j["state"], j["date"]))
         return dict(

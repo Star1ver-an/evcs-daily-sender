@@ -108,6 +108,10 @@ class TestObserver(unittest.TestCase):
     def sample(self):
         return self.watch.publish(self.now)
 
+    def repeat(self, attempt, state="accepted", **kwargs):
+        target = self.c["target"] + f":repeat:{attempt}"
+        self.insert(state, path=self.manual, target=target, **kwargs)
+
     def continuous(self, **kwargs):
         self.plan = replace(self.plan, last_day=None, **kwargs)
         self.enterContext(patch.object(o, "PLAN", self.plan))
@@ -303,7 +307,7 @@ class TestObserver(unittest.TestCase):
         a, b = self.migrate()
         for invalid in (
             [a], [a, a], [a, b | {"kind": "scheduled"}], [a, b | {"state": "failed"}],
-            [a, b | {"legacy": False}], [a, b | {"text": "redact-me"}],
+            [a, b | {"legacy": False}], [a, b | {"text": "redact-me"}], [a, b | {"attempt": 2}],
         ):
             self.history.write_text(json.dumps(invalid), encoding="ascii")
             sample = self.sample()
@@ -314,6 +318,120 @@ class TestObserver(unittest.TestCase):
         sample = self.sample()
         self.assertFalse(active(sample))
         self.assertEqual(sample["jobs"], [a, b])
+
+    def test_repeat_same_day_preserves_first_send_and_migrated_history_after_restart(self):
+        self.continuous()
+        old = self.migrate()
+        d = old[0]["date"]
+        prepare(self.manual)
+        self.insert("accepted", path=self.manual, day=d)
+        original = self.sample()["jobs"][0]
+        self.assertNotIn("attempt", original)
+        for n in range(2, 12):
+            self.repeat(n, day=d, receipt=f"private-receipt-{n}")
+        v = self.sample()
+        self.assertEqual(v["schema"], 1)
+        self.assertFalse(active(v))
+        expected = [original | {"attempt": n} for n in range(11, 1, -1)]
+        self.assertEqual(v["jobs"], expected + [original, *old])
+        self.assertNotIn("private-receipt", self.status.read_text("utf-8"))
+        self.watch = o.Observer(self.main.parent, self.status, self.history, lambda: self.reader)
+        self.assertEqual(self.sample()["jobs"], v["jobs"])
+        self.manual.unlink()
+        offline = self.sample()
+        self.assertEqual(active(offline), {("ledger", None)})
+        self.assertEqual(offline["jobs"], v["jobs"])
+
+    def test_repeat_after_scheduler_has_independent_receipt_and_alerts(self):
+        self.continuous()
+        self.insert("accepted")
+        scheduled = self.sample()["jobs"][0]
+        self.assertNotIn("attempt", scheduled)
+        prepare(self.manual)
+        self.now += o.WINDOW_MS
+        self.tick()
+        self.repeat(2, "queued")
+        self.assertEqual(self.sample()["jobs"][0]["state"], "pending")
+        self.repeat(2, receipt=None)
+        v = self.sample()
+        self.assertEqual(active(v), {("uncertain", self.day)})
+        self.assertEqual(v["jobs"][0]["state"], "uncertain")
+        self.repeat(2)
+        self.assertFalse(active(self.sample()))
+        self.repeat(3, "failed")
+        failed = self.sample()
+        self.assertEqual(active(failed), {("failed", self.day)})
+        self.assertEqual(failed["jobs"][2], scheduled)
+        self.assertEqual(
+            [(j["attempt"], j["state"]) for j in failed["jobs"][:2]],
+            [(3, "failed"), (2, "accepted")],
+        )
+
+    def test_rolling_history_retains_current_schedule_and_highest_numeric_attempts(self):
+        self.continuous(first_day=date(2030, 1, 1))
+        self.migrate()
+        self.insert("accepted")
+        prepare(self.manual)
+        self.now += o.WINDOW_MS
+        self.tick()
+        for n in range(2, 112):
+            self.repeat(n)
+        v = self.sample()
+        self.assertEqual(len(v["jobs"]), 100)
+        self.assertEqual(sum(j["kind"] == "scheduled" for j in v["jobs"]), 90)
+        self.assertEqual(sum(bool(j.get("legacy")) for j in v["jobs"]), 2)
+        attempts = [j["attempt"] for j in v["jobs"] if "attempt" in j]
+        self.assertEqual(attempts, list(range(111, 103, -1)))
+        self.assertNotIn(("missed", self.day), active(v))
+        self.assertEqual(self.sample(), v)
+        # A separate day's failed repeat is still in the ledger but not the display.
+        other = "2029-12-31"
+        self.now += 1000
+        self.insert("accepted", path=self.manual, day=other)
+        self.repeat(2, "failed", day=other)
+        self.now += 1000
+        for n in range(112, 120):
+            self.repeat(n)
+        sample = self.sample()
+        self.assertNotIn(other, {j["date"] for j in sample["jobs"]})
+        self.assertIn(("failed", other), active(sample))
+
+    def test_repeat_suffix_requires_manual_ledger_exact_group_and_canonical_number(self):
+        self.continuous()
+        prepare(self.manual)
+        self.repeat(999_999_999)
+        self.assertEqual(self.sample()["jobs"][0]["attempt"], 999_999_999)
+        t = self.c["target"]
+        for suffix in ("0", "1", "02", "+2", "2.0", "２", "2:extra", "1000000000", ""):
+            with self.subTest(suffix=suffix):
+                with closing(sqlite3.connect(self.manual)) as db, db:
+                    db.execute("DELETE FROM deliveries")
+                self.repeat(suffix)
+                with self.assertRaises(ValueError):
+                    o.read_ledger(self.manual, "manual", t, self.now)
+        self.insert("accepted", target=t + ":repeat:2")
+        with self.assertRaises(ValueError):
+            o.read_ledger(self.main, "scheduled", t, self.now)
+        with closing(sqlite3.connect(self.manual)) as db, db:
+            db.execute("DELETE FROM deliveries")
+        self.insert("accepted", path=self.manual, target="0" * 64 + ":repeat:2")
+        with self.assertRaises(ValueError):
+            o.read_ledger(self.manual, "manual", t, self.now)
+
+    def test_previous_sample_rejects_invalid_or_duplicate_attempts(self):
+        self.continuous()
+        prepare(self.manual)
+        self.insert("accepted", path=self.manual)
+        self.repeat(2)
+        v = self.sample()
+        repeated = v["jobs"][0]
+        invalid = [{"attempt": value} for value in (1, True, None, 2.0, "2", 1_000_000_000)]
+        for changes in [*invalid, {"kind": "scheduled"}, {"legacy": True}, {}]:
+            with self.subTest(changes=changes):
+                bad = v | {"jobs": [repeated, repeated | changes]}
+                self.status.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    o.load_previous(self.status, self.c["target"], self.now)
 
     def test_projection_is_read_only_and_omits_private_fields(self):
         self.insert("accepted")

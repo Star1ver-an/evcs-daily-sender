@@ -6,7 +6,7 @@ import socket
 import struct
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -52,6 +52,7 @@ def sample(day, stamp):
 
 class TestManual(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"EVCS_MANAGED_PLAN": "0"}))
         self.enterContext(patch.object(m, "PLAN", replace(m.PLAN, manual=True, scheduled=True)))
         self.enterContext(patch("socket.socket", side_effect=AssertionError("network forbidden")))
         self.enterContext(patch.object(socket, "SO_PEERCRED", 17, create=True))
@@ -157,6 +158,224 @@ class TestManual(unittest.TestCase):
 
     def continuous(self):
         self.enterContext(patch.object(m, "PLAN", replace(m.PLAN, last_day=None)))
+
+    def control(self):
+        plan = replace(m.PLAN, last_day=None, source="platform")
+        self.enterContext(patch.dict(os.environ, {"EVCS_MANAGED_PLAN": "1"}))
+        self.enterContext(patch.object(m, "PLAN", plan))
+        self.enterContext(patch.object(m.managed, "PLAN", plan))
+        self.enterContext(patch.object(m, "HOME", self.root))
+        self.enterContext(patch.object(m.managed, "PATH", self.root / "cloud-plan.json"))
+        self.enterContext(patch.object(m.time, "sleep"))
+        self.now = datetime(2026, 12, 17, 9, 5, tzinfo=m.BEIJING)
+        self.prepare(date(2026, 12, 16))
+        base = dict(revision=1, groupName=m.ROOM, thread=self.cfg["thread"], time="07:00",
+                    windowMinutes=30, until=None, enabled=True, skip=False)
+        base["from"] = "2026-12-16"
+        self.plan = m.managed.Schedule(self.cfg, [base])
+        self.check = dict(action="testCloud", revision=1, requestId="5400e67a-2ed1-4d15-8a94-8a00f48499a0")
+        self.in_lock = False
+
+        @contextmanager
+        def lock():
+            self.assertFalse(self.in_lock)
+            self.in_lock = True
+            try:
+                yield
+            finally:
+                self.in_lock = False
+
+        def load(cfg):
+            self.assertTrue(self.in_lock)
+            self.assertEqual(cfg, self.cfg)
+            return self.plan
+
+        def persist(saved):
+            self.assertTrue(self.in_lock)
+            self.plan = saved
+
+        def request(hub, path, **kw):
+            self.assertTrue(self.in_lock)
+            if path == "/groups/new%40chatroom":
+                return dict(self.group, id="new@chatroom", roomId="new@chatroom",
+                            name=hub.group_name, displayName=hub.group_name)
+            data = self.request(path, **kw)
+            if data and path.startswith("/sends"):
+                data["destination"] = hub._thread
+            return data
+
+        self.enterContext(patch.object(m.managed, "lock", lock))
+        self.enterContext(patch.object(m.managed, "load", load))
+        self.enterContext(patch.object(m.managed, "persist", persist))
+        self.resolve = self.enterContext(patch.object(m.managed, "resolve", return_value="new@chatroom"))
+        self.enterContext(patch.object(m.AgentWechat, "_request", autospec=True, side_effect=request))
+        self.bridge.refresh(self.cfg)
+
+    def frame(self, body, **kw):
+        return json.loads(self.request_frame((json.dumps(body) + "\n").encode(), **kw))
+
+    def test_managed_mode_is_opt_in_and_requires_version_bound_frames(self):
+        self.continuous()
+        self.assertEqual(self.frame({"action": "saveCloud", "plan": {}})["state"], "blocked")
+        self.assertEqual(self.call(self.line(planRevision=1)), "blocked")
+        self.control()
+        lookup = dict(action="inspect", date=str(self.day))
+        for body in (self.payload, lookup):
+            self.assertEqual(self.frame(body)["state"], "blocked")
+            for value in (True, 1.0, "1", None, -1, 0, 2):
+                self.assertEqual(self.frame(dict(body, planRevision=value))["state"], "blocked")
+        self.assertEqual(self.frame(dict(lookup, planRevision=1)), {"state": "new", "attempt": 0})
+        self.assertFalse(self.posts)
+        self.assertFalse((self.root / "cloud-tests.sqlite").exists())
+        self.source.assert_not_called()
+
+    def test_managed_save_and_current_group_repeats(self):
+        self.control()
+        self.insert(self.auto, self.key)
+        destination = "新群" + "🚗" * 60
+        change = dict(self.plan.public(), groupName=destination, groupNames=[destination], enabled=False, time="10:15")
+        frame = dict(action="saveCloud", plan=change)
+        saved = self.frame(frame)
+        self.assertEqual(saved, {"state": "saved", "plan": dict(change, revision=2), "nextMs": None})
+        self.assertEqual(self.frame(frame), {"state": "blocked", "code": "stale"})
+        self.assertEqual(self.frame(self.check), {"state": "blocked", "code": "stale"})
+        self.assertEqual(self.frame(dict(self.payload, planRevision=1))["code"], "stale")
+        self.assertFalse(self.posts)
+        self.assertEqual(self.frame(dict(action="inspect", date=str(self.day), planRevision=2)),
+                         {"state": "new", "attempt": 0})
+        self.assertEqual(self.frame(dict(self.check, revision=2)), {"state": "accepted"})
+        self.assertEqual(self.call(self.line(planRevision=2)), "accepted")
+        self.assertEqual(self.call(self.line(planRevision=2, attempt=2)), "accepted")
+        self.assertEqual(self.call(self.line(planRevision=2, attempt=2)), "accepted")
+        self.assertEqual([body["threadId"] for _, body in self.posts], ["new@chatroom"] * 3)
+        self.assertEqual(self.posts[1][0], m.key_for(self.day, self.plan.target))
+        self.assertEqual(self.posts[2][0], self.posts[1][0] + ":repeat:2")
+        self.assertEqual(self.cfg["thread"], "test@chatroom")
+        self.assertIsNone(self.journal.read(self.key))
+
+    def test_managed_cutoff_and_disabled_schedule(self):
+        self.control()
+        change = dict(self.plan.public(), time="10:15", windowMinutes=15)
+        saved = self.frame(dict(action="saveCloud", plan=change))
+        self.assertEqual(saved["nextMs"], int(self.now.replace(hour=10, minute=15).timestamp() * 1000))
+        self.assertEqual(self.call(self.line(planRevision=2)), "reserved")
+        self.assertEqual(self.frame(dict(action="inspect", date=str(self.day), planRevision=2))["state"], "reserved")
+        self.assertFalse(self.posts)
+        self.now = self.now.replace(hour=10, minute=30)
+        self.prepare(self.day)
+        self.assertEqual(self.call(self.line(planRevision=2)), "accepted")
+
+    def test_managed_self_check_is_separate_deduplicated_and_rate_limited(self):
+        self.control()
+        before = self.web.read_bytes(), self.auto.read_bytes()
+        self.reply = "queued"
+        self.assertEqual(self.frame(self.check), {"state": "accepted"})
+        self.assertEqual(self.posts[0][1], {"threadId": self.cfg["thread"], "text":
+                         "【微信日报自检】这是一条测试消息，用于确认群消息发送正常。"})
+        self.restart()
+        self.bridge.refresh(self.cfg)
+        self.assertEqual(self.frame(self.check), {"state": "accepted"})
+        second = dict(self.check, requestId="53948f2c-41c2-4885-87fe-6298c486f54d")
+        self.assertEqual(self.frame(second), {"state": "blocked", "code": "cooldown"})
+        self.assertEqual(len(self.posts), 1)
+        self.now += timedelta(seconds=m.CHECK_COOLDOWN + 1)
+        self.assertEqual(self.frame(second), {"state": "accepted"})
+        self.assertEqual(len(self.posts), 2)
+        self.assertTrue((self.root / "cloud-tests.sqlite").is_file())
+        self.assertEqual((self.web.read_bytes(), self.auto.read_bytes()), before)
+        self.source.assert_not_called()
+
+    def test_managed_self_check_reconciles_lost_receipts_only(self):
+        self.control()
+        self.reply, self.receipt = "lost", None
+        self.assertEqual(self.frame(self.check), {"state": "uncertain"})
+        self.receipt = "queued"
+        self.assertEqual(self.frame(self.check), {"state": "pending"})
+        self.receipt = "failed"
+        self.assertEqual(self.frame(self.check), {"state": "failed"})
+        self.assertEqual(self.frame(self.check), {"state": "failed"})
+        self.assertEqual(len(self.posts), 1)
+        self.source.assert_not_called()
+
+    def test_managed_control_frames_are_closed_and_never_take_text_or_target(self):
+        self.control()
+        save = dict(action="saveCloud", plan=self.plan.public())
+        for body in (self.check, save):
+            self.assertEqual(self.frame(body, uid=0)["state"], "blocked")
+            for field in ("text", "account", "thread", "target", "planRevision", "date"):
+                self.assertEqual(self.frame(body | {field: "tampered"})["state"], "blocked")
+        for value in (True, None, 1, "invalid", self.check["requestId"].upper(),
+                      self.check["requestId"].replace("-4d15-", "-1d15-")):
+            self.assertEqual(self.frame(dict(self.check, requestId=value))["state"], "blocked")
+        self.assertEqual(self.frame(dict(self.check, revision=True))["state"], "blocked")
+        self.assertEqual(self.frame(dict(save, plan=dict(save["plan"], until="bad")))["code"], "invalid")
+        self.resolve.side_effect = m.managed.PlanError("ambiguous")
+        ambiguous = dict(save["plan"], groupName="同名群", groupNames=["同名群"])
+        self.assertEqual(self.frame(dict(save, plan=ambiguous))["code"], "ambiguous")
+        with patch.dict(self.group, {"name": "changed"}):
+            self.assertEqual(self.frame(self.check), {"state": "blocked", "code": "offline"})
+        with patch.dict(self.account, {"connection": "offline"}):
+            self.assertEqual(self.frame(self.check), {"state": "blocked", "code": "offline"})
+        self.assertFalse(self.posts)
+        self.source.assert_not_called()
+
+    def test_managed_multiple_rooms_isolate_reports_and_self_checks(self):
+        self.control()
+        self.insert(self.auto, self.key)
+        targets = [m.ROOM, "模拟备选群"]
+        change = dict(self.plan.public(), groupNames=targets, enabled=False)
+        self.assertEqual(self.frame(dict(action="saveCloud", plan=change))["state"], "saved")
+        legacy = {k: v for k, v in self.plan.public().items() if k != "groupNames"}
+        self.assertEqual(self.frame(dict(action="saveCloud", plan=legacy)), {"state": "blocked", "code": "stale"})
+        lookup = dict(action="inspect", date=str(self.day), planRevision=2)
+        check = dict(self.check, revision=2)
+        body = dict(self.payload, planRevision=2)
+        for candidate in (check, lookup, body):
+            for invalid in (None, False, True, 0.0, 1.0, -1, "1", 2, 19, 20, 1_000_000):
+                self.assertEqual(self.frame(dict(candidate, groupIndex=invalid))["state"], "blocked")
+        self.assertEqual(self.frame(lookup), {"state": "accepted", "attempt": 1})
+        self.assertEqual(self.frame(dict(lookup, groupIndex=1)), {"state": "new", "attempt": 0})
+        self.assertFalse(self.posts)
+        # A duplicate request never multiplies within one room. The same UUID in
+        # another room must not claim that first room's receipt or cooldown.
+        for index in (1, 1, 0, 0):
+            self.assertEqual(self.frame(dict(check, groupIndex=index)), {"state": "accepted"})
+        self.assertEqual(self.frame(check), {"state": "accepted"})
+        self.assertEqual([d["threadId"] for _, d in self.posts], ["new@chatroom", "test@chatroom"])
+        self.assertEqual(len({k for k, _ in self.posts}), 2)
+        self.reply = self.receipt = "queued"
+        self.assertEqual(self.frame(dict(body, groupIndex=1)), {"state": "pending"})
+        self.assertEqual(self.frame(dict(lookup, groupIndex=1)), {"state": "pending", "attempt": 1})
+        self.receipt = self.reply = "accepted"
+        self.assertEqual(self.frame(dict(body, attempt=2)), {"state": "accepted"})
+        self.bridge.refresh(self.cfg)
+        self.bridge.poll()
+        self.assertEqual(self.frame(dict(lookup, groupIndex=1)), {"state": "accepted", "attempt": 1})
+        self.assertEqual(self.frame(lookup), {"state": "accepted", "attempt": 2})
+        self.assertEqual(self.frame(dict(body, groupIndex=1, attempt=2)), {"state": "accepted"})
+        self.assertEqual([d["threadId"] for _, d in self.posts[2:]],
+                         ["new@chatroom", "test@chatroom", "new@chatroom"])
+        unchanged = dict(change, revision=2, groupNames=[m.ROOM])
+        self.assertEqual(self.frame(dict(action="saveCloud", plan=unchanged))["state"], "saved")
+        self.assertEqual(self.frame(dict(check, groupIndex=1))["code"], "stale")
+        self.assertEqual(self.frame(dict(body, planRevision=3, groupIndex=1))["state"], "blocked")
+        self.assertEqual(len(self.posts), 5)
+
+    def test_managed_save_frame_supports_twenty_full_unicode_names(self):
+        self.control()
+        names = [f"{i:02}" + "🚗" * 62 for i in range(20)]
+        change = dict(self.plan.public(), groupName=names[0], groupNames=names)
+        frame = dict(action="saveCloud", plan=change)
+        with patch.object(m.managed, "save", return_value=self.plan) as save:
+            for ascii_only in (False, True):
+                raw = (json.dumps(frame, ensure_ascii=ascii_only) + "\n").encode()
+                self.assertGreater(len(raw), 2048)
+                self.assertLess(len(raw), m.MAX_FRAME)
+                self.assertEqual(json.loads(self.request_frame(raw))["state"], "saved")
+                save.assert_called_with(self.cfg, change, self.now)
+                save.reset_mock()
+            self.assertEqual(self.call(b" " * m.MAX_FRAME + raw), "blocked")
+            save.assert_not_called()
 
     def insert(self, path, key, status="accepted", *, content=None, receipt="original"):
         with closing(m.Journal(path)) as ledger, ledger.db:

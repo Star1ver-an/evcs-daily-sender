@@ -9,6 +9,7 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 from settings import PLAN
+import managed
 
 _BASE = "/production/api/integration/"
 _BEIJING = timezone(timedelta(hours=8))
@@ -69,16 +70,21 @@ def read_snapshot(day: date, *, preview=False) -> dict:
     overview = _get(_BASE + "daily-push", 512 * 1024)
     cloud = overview.get("cloud")
     config, agent = overview.get("config"), overview.get("agent")
+    group = _GROUP
+    if managed.enabled():
+        control = managed.load(private_json(Path('/run/secrets/binding.json'), 16384))
+        if type(cloud) is not dict or cloud.get('plan') != control.public():
+            raise TrialSourceError('cloud plan not synchronized')
+        group = control.group_name
     if (
         type(config) is not dict
         or config.get("mode") != "off"
         or overview.get("liveAllowed") is not False
-        or config.get("time") != "07:00"
-        or config.get("groupName") != _GROUP
+        or (not managed.enabled() and (config.get("time") != "07:00" or config.get("groupName") != _GROUP))
         or type(agent) is not dict
-        or agent.get("groupName") != _GROUP
+        or agent.get("groupName") != group
         or type(cloud) is not dict
-        or cloud.get("groupName") != _GROUP
+        or cloud.get("groupName") != group
         or cloud.get("running") is not True
         or cloud.get("fresh") is not True
         or cloud.get("wechat") != "online"

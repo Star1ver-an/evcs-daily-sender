@@ -1,4 +1,4 @@
-"""Single-room test bridge. The peer may confirm a platform preview, never supply text or a recipient."""
+"""Confirm one preview for a saved room. The peer cannot supply text or a thread ID."""
 
 import json
 import os
@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import managed
 from agent_wechat import AgentWechat, AgentWechatError
 from daily_sender import BEIJING, review
 from delivery import ACTIVE, Journal, digest
@@ -32,12 +33,21 @@ START = PLAN.start
 END = PLAN.end
 
 
-def reserved(now, day):
+def reserved(now, day, plan=None):
+    if plan is not None:
+        end = plan.cutoff(day)
+        return end is not None and now < end
     return PLAN.scheduled and PLAN.covers(day) and now < cutoff(day)
 
 
 HASH = re.compile(r"[a-f0-9]{64}")
 MAX_ATTEMPT = 999_999_999
+# A save may contain 20 names and the primary name, each up to 64 Unicode
+# characters (12 ASCII bytes each in JSON surrogate-pair form).
+MAX_FRAME = 24 * 1024
+CHECK_TEXT = "【微信日报自检】这是一条测试消息，用于确认群消息发送正常。"
+CHECK_COOLDOWN = 15
+REQUEST_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 
 def require(ok):
@@ -78,15 +88,24 @@ def allowed(now, day, expires):
     return available(now, day) and 0 < remaining <= 310000
 
 
-def parse(data):
+def decode_frame(data):
     require(
-        0 < len(data) < 512
+        0 < len(data) < MAX_FRAME
         and data.endswith(b"\n")
         and data.count(b"\n") == 1
         and b"\r" not in data
     )
     request = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
-    require(type(request) is dict and type(request.get("date")) is str)
+    require(type(request) is dict and (len(data) < 512 or request.get("action") == "saveCloud"))
+    return request
+
+
+def revision(value):
+    return type(value) is int and 1 <= value <= 9_007_199_254_740_991
+
+
+def parse_report(request):
+    require(type(request.get("date")) is str)
     day = date.fromisoformat(request["date"])
     require(day.isoformat() == request["date"])
     if set(request) == {"action", "date"} and request["action"] == "inspect":
@@ -122,9 +141,11 @@ def attempt_for(key, base):
 
 
 class ManualHub(AgentWechat):
-    def __init__(self, config):
+    def __init__(self, config, plan=None):
+        room = ROOM if plan is None else plan.group_name
         require(
-            config["name"] == ROOM
+            config["name"] == room
+            and (plan is None or config["target"] == plan.target)
             and config["account"] == PLAN.account
             and type(config["expiry"]) is int
             and PLAN.accepts_expiry(config["expiry"], clock())
@@ -134,7 +155,7 @@ class ManualHub(AgentWechat):
             config["account"],
             config["thread"],
             own_username=config["own"],
-            group_name=ROOM,
+            group_name=room,
         )
         require(config["target"] == self.binding_hash())
         self.expiry = config["expiry"]
@@ -147,8 +168,8 @@ class ManualHub(AgentWechat):
             not g
             or g.get("id") != self._thread
             or g.get("roomId") != self._thread
-            or g.get("displayName") != ROOM
-            or g.get("name") != ROOM
+            or g.get("displayName") != self.group_name
+            or g.get("name") != self.group_name
             or g.get("isInGroup") is not True
             or g.get("accountId", self._account) != self._account
         ):
@@ -174,7 +195,16 @@ class ManualHub(AgentWechat):
         return super().send_text(text, key, valid=valid)
 
 
-def client():
+class CheckHub(ManualHub):
+    """Only the fixed self-check text is allowed, independently of report permissions."""
+
+    def send_text(self, text, key, *, valid):
+        if not self.permit or self.permit != (key, CHECK_TEXT, valid) or text != CHECK_TEXT or not valid():
+            raise AgentWechatError("locked")
+        return AgentWechat.send_text(self, text, key, valid=valid)
+
+
+def base_config():
     meta = BINDING.lstat()
     require(
         stat.S_ISREG(meta.st_mode)
@@ -182,7 +212,11 @@ def client():
         and stat.S_IMODE(meta.st_mode) == 0o400
         and meta.st_size <= 16384
     )
-    return ManualHub(json.loads(BINDING.read_bytes(), object_pairs_hook=unique))
+    return json.loads(BINDING.read_bytes(), object_pairs_hook=unique)
+
+
+def client():
+    return ManualHub(base_config())
 
 
 def scheduled(path, key):
@@ -218,10 +252,68 @@ def state(row, expected):
     return "uncertain"
 
 
+def self_check(cfg, plan, request_id, path):
+    """Caller owns the shared plan lock. A distinct ledger keeps tests out of daily history."""
+    hub = CheckHub(plan.config(cfg), plan)
+    prefix = f"evcs:cloud-test:{request_id}:"
+    key = f"{prefix}{plan.revision}:{plan.target}"
+    started = clock().timestamp()
+
+    def valid():
+        now = clock().timestamp()
+        return started <= now < min(started + 20, hub.expiry)
+
+    with closing(Journal(path)) as journal:
+        journal.db.execute("PRAGMA trusted_schema=OFF")
+        journal.db.execute("PRAGMA synchronous=FULL")
+        previous = journal.db.execute(
+            "SELECT business_key FROM deliveries WHERE business_key GLOB ?", (prefix + "*:" + plan.target,)
+        ).fetchall()
+        if previous and previous != [(key,)]:
+            return {"state": "blocked", "code": "stale"}
+        if not previous:
+            recent = journal.db.execute(
+                "SELECT 1 FROM deliveries WHERE created > ? AND business_key GLOB ? LIMIT 1",
+                (int(started) - CHECK_COOLDOWN, "*:" + plan.target),
+            ).fetchone()
+            if recent:
+                return {"state": "blocked", "code": "cooldown"}
+            hub.permit = key, CHECK_TEXT, valid
+            try:
+                journal.submit_once(hub, key, CHECK_TEXT, valid=valid)
+            except AgentWechatError:
+                if not journal.read(key):
+                    return {"state": "blocked", "code": "offline"}
+            finally:
+                hub.permit = None
+        # A lost response authorizes only lookups using this original key, including on restart.
+        row = journal.read(key)
+        if not row or row[1] != digest(CHECK_TEXT):
+            return {"state": "uncertain"}
+        for delay in (0, 0.4, 0.8):
+            if row[0] not in ACTIVE or not valid():
+                break
+            if delay:
+                time.sleep(delay)
+            try:
+                journal.reconcile(hub, key)
+            except AgentWechatError:
+                return {"state": "uncertain"}
+            row = journal.read(key)
+        return {"state": state(row, digest(CHECK_TEXT))}
+
+
 class Bridge:
-    def __init__(self, hub, journal, outbox):
+    def __init__(self, hub, journal, outbox, cfg=None):
         self.hub, self.journal, self.outbox = hub, journal, outbox
+        self.cfg = cfg
+        self.base_target = hub.binding_hash()
         self.cursor = ""
+
+    def refresh(self, cfg):
+        hub = ManualHub(cfg)
+        require(hub.binding_hash() == self.base_target)
+        self.cfg, self.hub = cfg, hub
 
     def original(self, key, expected):
         row = self.journal.read(key)
@@ -248,7 +340,7 @@ class Bridge:
         require(all(state(row, row[1]) == "accepted" for row in rows[:-1]))
         return auto, rows
 
-    def inspect(self, day, now):
+    def inspect(self, day, now, plan=None):
         # Preview is read-only: do not reconcile, touch the journal or fetch a message.
         if not PLAN.continuous or not available(now, day) or now.timestamp() >= self.hub.expiry:
             return {"state": "blocked", "attempt": 0}
@@ -257,17 +349,53 @@ class Bridge:
         except (OSError, sqlite3.Error, ValueError):
             return {"state": "uncertain", "attempt": 0}
         status = state(rows[-1], rows[-1][1]) if rows else "new"
-        if reserved(now, day):
+        if reserved(now, day, plan):
             status = "reserved"
         return {"state": status, "attempt": len(rows)}
 
     def confirm(self, data):
-        day, expected, expires, attempt = parse(data)
+        request = decode_frame(data)
+        if not managed.enabled():
+            return self.report(request)
+        require(PLAN.continuous and self.cfg is not None)
+        action = request.get("action")
+        if action == "saveCloud":
+            require(set(request) == {"action", "plan"})
+            body = request["plan"]
+            with managed.lock():
+                # A pre-multi-room client cannot show or confirm dropping other recipients.
+                if type(body) is dict and "groupNames" not in body:
+                    if len(managed.load(self.cfg).public()["groupNames"]) > 1:
+                        return {"state": "blocked", "code": "stale"}
+                now = clock()
+                plan = managed.save(self.cfg, body, now)
+                return {"state": "saved", "plan": plan.public(), "nextMs": plan.next_ms(now)}
+        group_index = request.pop("groupIndex", 0)
+        require(type(group_index) is int and 0 <= group_index < 20)
+        if action == "testCloud":
+            require(set(request) == {"action", "revision", "requestId"})
+            require(type(request["requestId"]) is str and REQUEST_ID.fullmatch(request["requestId"]))
+            version = request["revision"]
+        else:
+            version = request.pop("planRevision", None)
+        require(revision(version))
+        with managed.lock():
+            plan = managed.load(self.cfg)
+            if version != plan.revision:
+                return {"state": "blocked", "code": "stale"}
+            plan = plan.for_room(group_index)
+            if action == "testCloud":
+                return self_check(self.cfg, plan, request["requestId"], self.outbox.with_name("cloud-tests.sqlite"))
+            self.hub = ManualHub(plan.config(self.cfg), plan)
+            return self.report(request, plan)
+
+    def report(self, request, plan=None):
+        day, expected, expires, attempt = parse_report(request)
         now = clock()
         if attempt is None:
-            return self.inspect(day, now)
+            return self.inspect(day, now, plan)
         require(allowed(now, day, expires))
-        if reserved(now, day):
+        if reserved(now, day, plan):
             return "reserved"
         target = self.hub.binding_hash()
         base = key_for(day, target)
@@ -298,7 +426,7 @@ class Bridge:
             current_auto, current = self.history(base)
             return (
                 allowed(now, day, expires)
-                and not reserved(now, day)
+                and not reserved(now, day, plan)
                 and now.timestamp() < self.hub.expiry
                 and abs(now.timestamp() * 1000 - report["asOfMs"]) <= 90000
                 and current_auto == auto
@@ -319,22 +447,39 @@ class Bridge:
         return self.original(key, expected)
 
     def poll(self):
+        if managed.enabled():
+            with managed.lock():
+                plan = managed.load(self.cfg)
+                views = (plan.for_room(i) for i in range(len(plan.public()["groupNames"])))
+                self.poll_current({view.target: view for view in views})
+        else:
+            self.poll_current({self.hub.binding_hash(): None})
+
+    def poll_current(self, rooms):
         # One lookup per interval, including after a restart. Never resubmit an unresolved row.
         now = clock()
         if now < PLAN.start or (PLAN.end and now >= PLAN.end + timedelta(minutes=10)):
             return
+        # Keep the single lookup budget across every configured room. The selected
+        # row's target, not the last active UI tab, determines receipt validation.
+        scope = " OR ".join("business_key GLOB ?" for _ in rooms)
+        patterns = ["evcs:daily:*:" + target + "*" for target in rooms]
         row = self.journal.db.execute(
-            """SELECT business_key,content_hash FROM deliveries
+            f"""SELECT business_key,content_hash FROM deliveries
             WHERE status IN ('queued','submitting','unconfirmed') AND created >= ?
-            ORDER BY business_key <= ?, business_key LIMIT 1""",
-            (int(now.timestamp()) - 600, self.cursor),
+            AND ({scope}) ORDER BY business_key <= ?, business_key LIMIT 1""",
+            (int(now.timestamp()) - 600, *patterns, self.cursor),
         ).fetchone()
         if row:
             self.cursor, content = row
             try:
-                day = date.fromisoformat(self.cursor.split(":")[2])
-            except (IndexError, ValueError):
+                fields = self.cursor.split(":")
+                day = date.fromisoformat(fields[2])
+                view = rooms[fields[3]]
+            except (IndexError, KeyError, ValueError):
                 return
+            if view is not None:
+                self.hub = ManualHub(view.config(self.cfg), view)
             attempt = attempt_for(self.cursor, key_for(day, self.hub.binding_hash()))
             if attempt and day < now.date():
                 self.original(self.cursor, content)
@@ -346,9 +491,9 @@ def receive(conn):
     # The platform half-closes after its single line. Do not act on a partial or multi-line frame.
     end = time.monotonic() + 2
     data = b""
-    while len(data) < 512:
+    while len(data) < MAX_FRAME:
         conn.settimeout(max(0.001, end - time.monotonic()))
-        chunk = conn.recv(512 - len(data))
+        chunk = conn.recv(MAX_FRAME - len(data))
         require(time.monotonic() <= end)
         if not chunk:
             return data
@@ -359,6 +504,8 @@ def receive(conn):
 def handle(conn, bridge):
     try:
         result = bridge.confirm(receive(conn))
+    except managed.PlanError as exc:
+        result = {"state": "blocked", "code": exc.code}
     except sqlite3.Error:
         result = "uncertain"
     except Exception:
@@ -366,7 +513,7 @@ def handle(conn, bridge):
     try:
         conn.settimeout(1)
         payload = result if isinstance(result, dict) else {"state": result}
-        conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("ascii"))
+        conn.sendall((json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
     except OSError:
         pass
 
@@ -402,7 +549,8 @@ def serve():
     import fcntl
 
     require(PLAN.manual)
-    hub = client()
+    cfg = base_config()
+    hub = ManualHub(cfg)
     with (HOME / "manual-web.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (
@@ -411,7 +559,7 @@ def serve():
         ):
             journal.db.execute("PRAGMA trusted_schema=OFF")
             journal.db.execute("PRAGMA synchronous=FULL")
-            bridge = Bridge(hub, journal, HOME / "outbox.sqlite")
+            bridge = Bridge(hub, journal, HOME / "outbox.sqlite", cfg)
             bind(server)
             next_poll = 0
             print('{"manual":"listening"}', flush=True)
@@ -419,16 +567,17 @@ def serve():
                 signal.alarm(75)
                 if time.monotonic() >= next_poll:
                     next_poll = time.monotonic() + 30
-                    bridge.hub = client()
-                    require(bridge.hub.binding_hash() == hub.binding_hash())
-                    bridge.poll()
+                    bridge.refresh(base_config())
+                    try:
+                        bridge.poll()
+                    except managed.PlanError:
+                        print('{"manual":"plan_unavailable"}', flush=True)
                 try:
                     conn, _ = server.accept()
                 except TimeoutError:
                     continue
                 with conn:
-                    bridge.hub = client()
-                    require(bridge.hub.binding_hash() == hub.binding_hash())
+                    bridge.refresh(base_config())
                     handle(conn, bridge)
 
 

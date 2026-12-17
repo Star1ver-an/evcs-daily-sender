@@ -1,4 +1,4 @@
-"""Scheduled reporting to one verified group. No arbitrary message input."""
+"""Scheduled reporting to verified groups. No arbitrary message input."""
 
 import fcntl
 import json
@@ -9,7 +9,8 @@ import stat
 import sys
 import threading
 import time
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -23,6 +24,7 @@ def restrict(event, args):
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import managed
 from agent_wechat import AgentWechat, AgentWechatError
 from daily_sender import BEIJING, business_day, review
 from delivery import ACTIVE, Journal, digest
@@ -44,14 +46,26 @@ def clock():
     return datetime.now(BEIJING)
 
 
-def slot(t):
+def slot(t, plan=None):
+    if plan is not None:
+        ensure(t.utcoffset() is not None)
+        day = t.astimezone(BEIJING).date() - timedelta(days=1)
+        if PLAN.covers(day):
+            start, end = plan.start(day), plan.cutoff(day)
+            if start and end and start <= t < end:
+                return day
+        return None
     d = business_day(t)
     return d if PLAN.scheduled and PLAN.covers(d) else None
 
 
 def checked(day):
-    r = read_snapshot(day)
-    c = review(r, day)
+    if managed.enabled():
+        r = read_snapshot(day, preview=True)
+        c = review(r, day, preview=True)
+    else:
+        r = read_snapshot(day)
+        c = review(r, day)
     ensure(abs(clock().timestamp() * 1000 - r["asOfMs"]) <= 90000)
     return c, r["asOfMs"]
 
@@ -63,23 +77,50 @@ def key_for(day, target):
 class TrialHub(AgentWechat):
     """send_text() remains locked unless the approved, freshly rendered job is in progress."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, selection=None):
         ensure(
             config["name"] == ROOM
             and config["account"] == PLAN.account
             and type(config["expiry"]) is int
             and PLAN.accepts_expiry(config["expiry"], clock())
+            and config["target"] == digest(config["own"] + "\n" + config["thread"])
         )
+        self.base_target = config["target"]
+        self.base_config = config
+        self._verified_version = None
+        self.plan = (selection or managed.load(config)) if managed.enabled() else None
+        if self.plan is not None:
+            config = self.plan.config(config)
+            ensure(config["target"] == self.plan.target and config["name"] == self.plan.group_name)
         super().__init__(
             config["token"],
             config["account"],
             config["thread"],
             own_username=config["own"],
-            group_name=ROOM,
+            group_name=config["name"],
         )
         ensure(config["target"] == self.binding_hash())
         self.expiry = config["expiry"]
         self.permit = None
+
+    def still_current(self):
+        if self.plan is None:
+            return not managed.enabled()
+        # The plan writer holds our lock and replaces the whole file atomically.
+        # Cache the validated inode per tick, never across independent selections.
+        meta = managed.PATH.lstat()
+        version = (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
+        if self._verified_version == version:
+            return True
+        current = managed.load(self.base_config)
+        valid = (
+            current.revision == self.plan.revision
+            and current.for_room(self.plan.index).target == self.binding_hash()
+            and current.public() == self.plan.public()
+        )
+        if valid:
+            self._verified_version = version
+        return valid
 
     def check_target(self):
         super().check_target()
@@ -87,8 +128,8 @@ class TrialHub(AgentWechat):
         if (
             not group
             or group.get("accountId", self._account) != self._account
-            or group.get("name") != ROOM
-            or group.get("displayName") != ROOM
+            or group.get("name") != self.group_name
+            or group.get("displayName") != self.group_name
             or group.get("id") != self._thread
             or group.get("roomId") != self._thread
             or group.get("isInGroup") is not True
@@ -96,7 +137,7 @@ class TrialHub(AgentWechat):
             raise AgentWechatError("room changed")
 
     def target_hash(self):
-        if self.permit is None or slot(clock()) != self.permit[0]:
+        if self.permit is None or slot(clock(), self.plan) != self.permit[0]:
             raise AgentWechatError("outside authorized trial")
         return self.binding_hash()
 
@@ -131,7 +172,7 @@ def publish_expiry(expiry):
         os.replace(f.name, path)
 
 
-def client():
+def binding_config():
     config = Path("/run/secrets/binding.json")
     st = config.lstat()
     ensure(
@@ -140,15 +181,20 @@ def client():
         and st.st_uid == 24362
         and stat.S_IMODE(st.st_mode) == 0o400
     )
-    return TrialHub(json.loads(config.read_bytes(), object_pairs_hook=unique))
+    return json.loads(config.read_bytes(), object_pairs_hook=unique)
 
 
-def transmit(day, hub, journal):
-    ensure(PLAN.scheduled and PLAN.covers(day) and slot(clock()) == day)
+def client():
+    return TrialHub(binding_config())
+
+
+def transmit(day, hub, journal, *, snapshot=None, polls=3):
+    ensure(day is not None and slot(clock(), hub.plan) == day and hub.still_current())
     key = key_for(day, hub.binding_hash())
     if journal.read(key):
         return journal.reconcile(hub, key)
-    # A previous plan might already have used the same key in the manual ledger.
+    # A manual confirmation consumes this room's first send only. The plan's
+    # effective dates prevent a later edit from re-arming the completed day.
     other = HOME / "manual-web.sqlite"
     if other.exists():
         with closing(
@@ -156,15 +202,16 @@ def transmit(day, hub, journal):
         ) as db:
             if db.execute("SELECT 1 FROM deliveries WHERE business_key=?", (key,)).fetchone():
                 return "manual_exists"
-    c, asof = checked(day)
+    c, asof = snapshot if snapshot is not None else checked(day)
     text = c.text
 
     def valid():
         now = clock()
         return (
             now.timestamp() < hub.expiry
-            and slot(now) == day
+            and slot(now, hub.plan) == day
             and abs(now.timestamp() * 1000 - asof) <= 90000
+            and hub.still_current()
         )
 
     ensure(
@@ -177,7 +224,7 @@ def transmit(day, hub, journal):
         state = journal.submit_once(hub, key, text, valid)
     finally:
         hub.permit = None
-    for _ in range(3):
+    for _ in range(polls):
         if state not in ACTIVE:
             break
         time.sleep(2)
@@ -186,8 +233,10 @@ def transmit(day, hub, journal):
 
 
 def summary(db):
+    plan = managed.load(binding_config()) if managed.enabled() else None
     rows = db.execute(
-        "SELECT business_key,status,receipt,updated FROM deliveries ORDER BY business_key DESC LIMIT 100"
+        "SELECT business_key,status,receipt,updated FROM deliveries ORDER BY business_key DESC LIMIT ?",
+        (90 * 20 if plan else 100,),
     ).fetchall()
     history = [
         dict(
@@ -195,18 +244,37 @@ def summary(db):
             status=s,
             receipt_confirmed=bool(r and s == "accepted"),
             updated=datetime.fromtimestamp(u, BEIJING).isoformat(timespec="seconds"),
+            **({"groupName": plan.rooms[k.split(":")[3]]} if plan else {}),
         )
-        for k, s, r, u in rows
+        for k, s, r, u in rows[:100]
     ]
     last = db.execute("SELECT t,state FROM ticks ORDER BY rowid DESC LIMIT 1").fetchone()
     ts = clock()
-    pending = [
-        str(d)
-        for d in PLAN.recent(ts.date())
-        if PLAN.scheduled
-        and ts >= cutoff(d)
-        and not any(r["day"] == str(d) and r["receipt_confirmed"] for r in history)
-    ]
+    confirmed = {k for k, s, receipt, _ in rows if s == "accepted" and receipt}
+    manual = HOME / "manual-web.sqlite"
+    recent = PLAN.recent(ts.date())
+    if plan and recent and manual.exists():
+        with closing(
+            sqlite3.connect(manual.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        ) as other:
+            for key, receipt in other.execute(
+                "SELECT business_key, receipt FROM deliveries WHERE business_key >= ? "
+                "AND business_key < ? AND status='accepted'",
+                (f"evcs:daily:{recent[0]}:", f"evcs:daily:{ts.date()}:"),
+            ):
+                parts = key.split(":")
+                if len(parts) == 4 and parts[-1] in plan.rooms and receipt:
+                    confirmed.add(key)
+    pending = []
+    for d in recent:
+        deadline = plan.cutoff(d) if plan else (cutoff(d) if PLAN.scheduled else None)
+        if deadline and ts >= deadline:
+            if plan:
+                missing = any(key_for(d, room) not in confirmed for room in plan.active_rooms(d))
+            else:
+                missing = not any(r["day"] == str(d) and r["receipt_confirmed"] for r in history)
+            if missing:
+                pending.append(str(d))
     return dict(
         time=ts.isoformat(timespec="seconds"),
         phase="continuous" if END is None else ("finished" if ts >= END else "trial"),
@@ -223,22 +291,101 @@ def summary(db):
     )
 
 
-def step(now, hub, journal, first):
-    day = slot(now)
-    for old in PLAN.recent(now.date()) if now.minute % 5 == 0 else ():
+def step_one(now, hub, journal, first, *, snapshot=None, batch=False):
+    day = slot(now, hub.plan)
+    # Reconcile prior days outside the active multi-room window so a stale
+    # receipt cannot delay this round of fresh reports.
+    reconcile = now.minute % 5 == 0 and not (batch and day)
+    for old in PLAN.recent(now.date()) if reconcile else ():
         key = key_for(old, hub.binding_hash())
         row = journal.read(key)
-        if old != day and row and row[0] in ACTIVE and now.minute % 5 == 0:
+        if old != day and row and row[0] in ACTIVE:
             try:
                 journal.reconcile(hub, key)
             except AgentWechatError:
                 pass
     if day:
-        return transmit(day, hub, journal)
+        return transmit(day, hub, journal, snapshot=snapshot, polls=1 if batch else 3)
     if first or now.minute % 5 == 0:
         hub.check_target()
         return "room_verified"
     return "waiting"
+
+
+def step(now, hub, journal, first):
+    if not hub.plan or len(hub.plan.active_rooms()) == 1:
+        return step_one(now, hub, journal, first)
+    day = slot(now, hub.plan)
+    if not day and not first and now.minute % 5:
+        return "waiting"
+    # All rooms see one verified snapshot. The same-day ledger is keyed by full
+    # binding hash, so a prior receipt in one room never masks another room.
+    targets = hub.plan.active_rooms()
+    if day:
+        ensure(hub.plan.active_rooms(day) == targets)
+    snapshot = None
+    if day and any(not journal.read(key_for(day, target)) for target in targets):
+        snapshot = checked(day)
+    path = journal.db.execute("PRAGMA database_list").fetchone()[2]
+
+    def one(index):
+        try:
+            room = TrialHub(hub.base_config, selection=hub.plan.for_room(index))
+            # sqlite3 connections must stay on the thread that created them.
+            with closing(Journal(path)) if path else nullcontext(journal) as local:
+                if path:
+                    local.db.execute("PRAGMA synchronous=FULL")
+                return step_one(now, room, local, first, snapshot=snapshot, batch=True)
+        except (AgentWechatError, TimeoutError):
+            return "check_wechat"
+        except Exception:
+            return "error"
+
+    if path:
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            outcomes = list(pool.map(one, range(len(targets))))
+    else:
+        outcomes = [one(i) for i in range(len(targets))]
+    if "error" in outcomes:
+        return "error"
+    if "check_wechat" in outcomes:
+        return "check_wechat"
+    if not day:
+        return "room_verified"
+    if all(value in ("accepted", "manual_exists") for value in outcomes):
+        return "accepted"
+    return next(value for value in outcomes if value not in ("accepted", "manual_exists"))
+
+
+def verify_rooms(hub):
+    if not hub.plan:
+        hub.check_target()
+        return {}
+
+    def check(index):
+        selection = hub.plan.for_room(index)
+        try:
+            TrialHub(hub.base_config, selection=selection).check_target()
+            verified = True
+        except (AgentWechatError, OSError, ValueError):
+            verified = False
+        return {"groupName": selection.group_name, "verified": verified}
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        rooms = list(pool.map(check, range(len(hub.plan.active_rooms()))))
+    ensure(any(item["verified"] for item in rooms))
+    return {"rooms": rooms}
+
+
+def cycle(journal, first, binding):
+    # This is the same exclusive lock used by the configuration writer. Never reuse
+    # a hub across ticks: the service credential is pinned, the managed room is not.
+    with managed.lock() if managed.enabled() else nullcontext():
+        hub = client()
+        ensure(binding is None or binding == hub.base_target)
+        if PLAN.continuous:
+            publish_expiry(hub.expiry)
+        return hub.base_target, step(clock(), hub, journal, first)
 
 
 def serve():
@@ -260,13 +407,7 @@ def serve():
                 break
             signal.alarm(85)
             try:
-                hub = client()
-                if binding is None:
-                    binding = hub.binding_hash()
-                ensure(binding == hub.binding_hash())
-                if PLAN.continuous:
-                    publish_expiry(hub.expiry)
-                result = step(now, hub, j, first)
+                binding, result = cycle(j, first, binding)
             except TrialSourceError:
                 result = "platform_not_ready"
             except AgentWechatError:
@@ -303,7 +444,7 @@ def main():
             return 0 if state["worker_ok"] else 1
     if sys.argv[1:2] == ["check"] and len(sys.argv) in (2, 3):
         hub = client()
-        hub.check_target()
+        checks = verify_rooms(hub)
         day = (
             date.fromisoformat(sys.argv[2])
             if len(sys.argv) == 3
@@ -315,13 +456,14 @@ def main():
             json.dumps(
                 dict(
                     verified=True,
-                    scheduled=PLAN.scheduled,
+                    scheduled=hub.plan.public()["enabled"] if hub.plan else PLAN.scheduled,
                     manual=PLAN.manual,
                     day=c.day,
                     rev=c.revision,
                     missing_pv=c.missing_pv,
                     contains_pending="待更新" in c.text,
                     trial_send=False,
+                    **checks,
                 )
             )
         )

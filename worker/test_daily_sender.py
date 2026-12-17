@@ -28,7 +28,7 @@ def example():
     block = "场站\n1.充电量：1.201度\n2.充电次数：2次\n3.收入：1.32元\n4.电费：0.91元\n5.服务费：0.41元\n光伏发电量0度，售电收入0元"
     return dict(date="2025-12-31", ready=True, revision=1, updatedMs=ms-10000,
                 asOfMs=ms, changed=False, stations=rows, manual=manual,
-                text="12月31日运营日报\n垚鑫" + block + "\n\n龙泉湖" + block)
+                text="12月31日运营日报\n东区" + block + "\n\n西区" + block)
 
 
 class DeliveryDecision(TestCase):
@@ -55,7 +55,7 @@ class DeliveryDecision(TestCase):
         self.assertEqual(tick(self.load, clock=lambda: NOW), "dry_run_ready")
         self.load.assert_called_once_with(DAY)
         self.client.send_text.assert_not_called()
-        self.assertNotIn("垚鑫", repr(review(self.report, DAY)))
+        self.assertNotIn("东区", repr(review(self.report, DAY)))
 
     def test_missing_pv_and_explicit_zero_differ(self):
         self.report["manual"][0]["generationKwh"] = ""

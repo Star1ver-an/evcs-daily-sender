@@ -52,11 +52,16 @@ def run():
         .replace("2026-12-17", str(now.date() + timedelta(days=1)))
         .replace("manual = false", "manual = true")
     )
+    long_run = sys.argv[1:] == ["--continuous"]
+    if long_run:
+        plan = "\n".join(line for line in plan.splitlines() if not line.startswith("last_day ="))
+        plan = plan.replace("continuous = false", "continuous = true")
     (ROOT / "plan.toml").write_text(plan)
     from example import synthetic
     from settings import PLAN
 
-    assert PLAN.manual and not PLAN.scheduled
+    assert PLAN.manual and not PLAN.scheduled and PLAN.continuous == long_run
+    expiry = int(now.timestamp()) + 30 * 86400 if long_run else PLAN.expiry
     for folder in ["/records", "/export", "/bridge", "/input"]:
         os.chown(folder, UID, 1000)
         os.chmod(folder, 0o2750)
@@ -70,7 +75,7 @@ def run():
             name=PLAN.room,
             target=target,
             own=own,
-            expiry=PLAN.expiry,
+            expiry=expiry,
         )
         p = Path("/run/secrets") / (role + ".json")
         p.write_text(json.dumps(doc))
@@ -160,6 +165,10 @@ def run():
             assert status["group"] == "verified" and status["wechat"] == "online"
             assert probe("run_trial", "check", str(earlier))["trial_send"] is False
             assert not posts
+            if long_run:
+                assert status["tokenExpiryMs"] == expiry * 1000
+                assert status["continuous"] and status["manual"] and not status["scheduled"]
+                assert probe("run_trial", "status")["phase"] == "continuous"
             jobs.append(request_uid(UID, "/work/app/manual.py", "serve", wait=False))
             wait_for("/bridge/manual.sock")
             frame = dict(
@@ -182,7 +191,8 @@ with socket.socket(socket.AF_UNIX) as link:
             assert observe()["jobs"][0]["state"] == "accepted"
             server.shutdown()
         print(
-            "PASS: fake loopback Hub, observer, read-only check, manual socket, one mock POST for two confirmations"
+            "PASS: fake loopback Hub, observer, read-only check, manual socket, one mock POST for two confirmations",
+            ("continuous" if long_run else "fixed"),
         )
     finally:
         for job in jobs:

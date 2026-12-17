@@ -1,0 +1,15 @@
+# 长期运行模板。设置第一份营业日期，次日 07:00 发出。请改成新项目实际日期。
+account = "daily-lab"
+room = "演练群"
+continuous = true
+first_day = 2026-12-17
+source = "files"    # files 或 platform
+scheduled = false
+manual = false
+
+# 数组顺序必须与数据源一致。仅明确允许的空站可以从正文省略。
+stations = [
+  { id = "A01", name = "东区", omit_if_empty = false },
+  { id = "B02", name = "西区", omit_if_empty = false },
+  { id = "C03", name = "南区", omit_if_empty = true }
+]

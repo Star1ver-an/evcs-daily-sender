@@ -1,12 +1,12 @@
 # 微信群运营日报机器人 · 架构与独立部署手册
 
-**交付基线 2026-12-17**　｜　普通微信群　｜　Linux x86-64　｜　北京时间 UTC+8
+**长期运行版 · 2026-12-17**　｜　普通微信群　｜　Linux x86-64　｜　北京时间 UTC+8
 
 一台常开主机、一套独立微信专号、一个核准群。每天 07:00 读取前一营业日的已核验日报，核对正文和接收群后提交。主机自行运行，操作员电脑关机不影响任务。每份日报都能追查提交记录。
 
-> **首次部署请走文件模式。** 先做第 2 节的离线验收，再按第 3 至 5 节接入自己的专号、群和数据。默认关闭定时和手动实发。第 6 节仅供已有数据平台的团队对接。只复制 `cloud/` 即可独立使用本目录。
+> **首次部署请走文件模式。** 先做第 2 节的离线验收，再按第 3 至 5 节接入自己的专号、群和数据。默认关闭定时和手动实发。第 6 节供已有数据平台的团队对接。旧版本请先看第 8 节的升级步骤。只复制 `cloud/` 即可独立使用本目录。
 
-## 1　现网如何发出一份日报
+## 1　机器人如何发送一份日报
 
 ```mermaid
 flowchart TB
@@ -20,27 +20,31 @@ flowchart TB
     J -->|"本机 HTTP 6174 · 同一幂等键"| H["Agent-WeChat Native"]
     H --> W["唯一绑定的普通微信群"]
     H -->|"查询原回执"| J
+    R["独立续期服务"] -->|"按账号分权轮换令牌"| H
     H -->|"只读账号与群状态"| O["监控进程"]
     J -->|"只读投递记录"| O
     O -->|"原子更新 status.json"| P
+    O --> N["独立告警记录 · 默认无网络"]
 ```
 
 | 组件 | 文件 | 责任与边界 |
 |---|---|---|
-| 上游数据平台 | 独立工程 | 负责订单分类、完整性、异常告警、金额、补录和最终排版。现网 06:30 开始准备昨日快照，07:00 复核 |
-| 定时发送 | `app/run_trial.py` | 每分钟检查一次，按 UTC+8 选昨天，限定营业日白名单及 07:00 至 07:30 前的窗口 |
+| 上游数据平台 | 独立工程 | 负责订单分类、完整性、异常告警、金额、补录和最终排版。按时提供新鲜且已核验的昨日快照 |
+| 定时发送 | `app/run_trial.py` | 每分钟检查一次，按 UTC+8 选昨天，在授权日期的 07:00 至 07:30 前提交 |
 | 正文复核 | `app/trial_source.py`、`app/daily_sender.py` | 从受控来源读取快照，以 Wh、分等原始值复算展示文本，逐字相等才提交原文。全程不调用大模型 |
 | 手动确认 | `app/manual.py` | 只接受日期、正文摘要、过期时间。重新读数据并核对，不接受调用方指定群或任意文案 |
 | 微信连接 | `hub.example`、`app/agent_wechat.py` | 通过 Agent-WeChat Native 4.8.0 维持专号会话，执行身份、群成员和回执校验 |
 | 发送凭证 | `app/delivery.py` | 先持久化业务键和正文摘要，再提交。断网或重启后按原键查询 |
 | 监控 | `app/observer.py` | 用独立只读令牌检查在线及在群状态，读取本机账本，每 30 秒输出一次状态和告警 |
+| 自动续期 | `app/renew.py` | 每小时检查两种短期令牌，提前 7 天轮换，只用本机管理接口 |
+| 独立通知 | `app/notify.py` | 无微信权限，记录微信掉线、监控异常、续期预警以及恢复事件，默认不联网 |
 
 ### 关键约束
 
-- 现网是有截止日期的试运行。交付版把日期、群名、账户槽、场站、上下游模式和两个发送开关移到了 `plan.toml`。保留了原来的 07:00 规则，支持跨月、跨年。
-- 现网第三站只有在已核实无订单且没有光伏或人工说明时才省略。光伏缺项不拼接“待更新”，明确填零会保留。标题直接使用“12月16日运营日报”这样的日期标题，不附加测试前缀、环比和设备观测。
-- 状态码等订单特例由上游判断。现网对状态 5 仅在零电量、零金额、零时长且无结算时保留告警并允许出报。机器人没有忽略未就绪数据的开关。
-- 本包不含生产数据平台、运营数据、专号登录态、令牌、旧群和历史回执。它不监听群消息，不启用 @ 问答、钉钉或 Muse。新实例需重新登录和绑定。普通微信专号受客户端登录、网络、上游版本和账号使用规则影响，建议预留人工值守与备用通知渠道。
+- 在 `plan.toml` 配置日期、群名、账号槽、场站、数据源和两个发送开关。长期计划每天 07:00 开始处理昨日数据，支持跨月、跨年。
+- 对配置为 `omit_if_empty = true` 的场站，只有在已核实无订单且没有光伏或人工说明时才省略。未填的光伏项不显示，明确填零会保留。日报标题以日期开头。
+- 上游负责处理订单异常和确认业务口径。机器人拒绝未就绪、数据不完整或金额无法核对的日报。
+- 本仓库不提供生产平台、经营数据、专号登录资料、令牌或历史回执。它不监听群消息，不启用 @ 问答、钉钉或 Muse。新实例需重新登录和绑定。普通微信专号受客户端登录、网络、上游版本和账号使用规则影响，建议预留人工值守与备用通知渠道。
 
 ## 2　从零开始，先做离线验收
 
@@ -48,7 +52,7 @@ flowchart TB
 
 使用独立、受维护的 Linux x86-64 主机，安装 Docker Engine、Docker Compose v2 或以上、Python 3.11+。主机采用标准 rootful Docker，需支持 host 网络、Unix 域套接字及数字 UID 映射。为容器和日志预留空间，开启系统校时。纯 Python 标准库，无需安装业务依赖包。
 
-以下操作在专用服务器上、用受信任的管理员终端执行。使用私有仓库时需要自己的 GitHub 读取权限。使用离线源码包可直接进入解压后的 `cloud` 目录。
+以下操作在独立服务器上用受信任的管理员终端执行。可克隆公开仓库，也可下载源码包并进入解压后的 `cloud` 目录。
 
 ```sh
 git clone https://github.com/Star1ver-an/evcs-daily-sender.git
@@ -69,22 +73,23 @@ sh ops/test.sh
 ### 3.1　设置计划
 
 ```sh
-cp -n plan.example plan.toml
+cp -n plan.continuous.example plan.toml
 vi plan.toml
 chmod 0644 plan.toml hub.example
 python3 -B ops/setup.py init
 python3 -IB app/example.py
 ```
 
-仅首次安装执行初始化。代码目录需允许容器用户读源码。`plan.toml` 不放密钥。示例计划使用过去的日期，务必替换。最后一行只向终端输出完整的合成 JSON，带 `example=true` 标记，发送端拒绝用它实发。
+仅首次安装执行初始化。代码目录需允许容器用户读源码。`plan.toml` 不放密钥。请把示例日期改为新实例实际要发的首个营业日，避免产生历史漏发告警。有限计划可复制 `plan.example`。最后一行只向终端输出完整的合成 JSON，带 `example=true` 标记，发送端拒绝用它实发。
 
 | 字段 | 配置方法 |
 |---|---|
 | `account` | 新实例的本地账号槽名称，如 `daily-lab`，与微信昵称分开管理 |
 | `room` | 填专号已加入、名称唯一的完整群名，第一轮用自己的小范围测试群 |
-| `first_day`、`last_day` | 不加引号的 TOML 日期，表示**日报营业日**，含首尾，共 1 至 90 天。要在 6 月 1 至 3 日早晨发三次，就填当年 5 月 31 日至 6 月 2 日 |
+| `continuous` | 长期模式填 `true` 且删除 `last_day`，有限计划填 `false` 并指定截止日。两种模式均不限制为 90 天 |
+| `first_day`、`last_day` | 不加引号的 TOML 日期，表示**日报营业日**，含首尾。要在 6 月 1 日开始发送，就填当年 5 月 31 日为首日。只有有限计划才有末日 |
 | `source` | `"files"` 使用本地 JSON。`"platform"` 使用同机平台 HTTP 接口。只选一个 |
-| `scheduled`、`manual` | 两者均从 `false` 开始，各自授权。手动授权从首个营业日 00:00 至末个营业日次日 07:30 前，期间能查询并确认已结束日期的日报 |
+| `scheduled`、`manual` | 两者均从 `false` 开始，各自授权。手动确认从首个营业日 00:00 起允许已结束日期，有限计划在末个营业日次日 07:30 停止 |
 | `stations` | 按上游顺序配置唯一的 `id`、`name` 和 `omit_if_empty`。名称不含末尾“场站”。可选空站仍须有一行完整的零值数据 |
 
 ### 3.2　启动微信连接并登录
@@ -98,18 +103,19 @@ python3 -B ops/setup.py bind
 
 1. `login` 首次创建账户槽，终端显示一个临时取码命令。在可信电脑的第二个 Bash 终端按提示替换 SSH 目标，取回 PNG。用专号在 270 秒内扫码并在手机确认。删除本地二维码，服务器端临时文件由工具清理。已在线时直接复用会话。
 2. `bind` 分页查找同名群，核对账号、群会话 ID、群名和在群状态。若出现重名，先更名再操作。核对目标群及 ID 尾号，按提示输入 `绑定 末六位`。若资料还在同步，稍候重新执行。
-3. 系统生成独立的发送令牌和只读令牌。发送权限由账号范围和应用内单群校验共同约束。绑定摘要为 `SHA256(UTF8(ownUsername + "\n" + threadId))`，改微信昵称不会改业务键。更换专号或目标群需要重新绑定。
+3. 系统生成独立的发送令牌和只读令牌。长期计划的两枚令牌有效期均为 30 天。发送权限由账号范围和应用内单群校验共同约束。绑定摘要为 `SHA256(UTF8(ownUsername + "\n" + threadId))`，改微信昵称不会改业务键。更换专号或目标群需要重新绑定。
 
 ### 3.3　启动只读检查
 
 ```sh
-docker compose up -d sender monitor
-docker compose ps
+docker compose --profile continuous up -d renew sender monitor notify
+docker compose --profile continuous ps
+docker compose exec -T renew python -IB /app/renew.py --check
 docker compose exec -T sender python -IB /app/run_trial.py status
 python3 -m json.tool runtime/export/status.json
 ```
 
-等一到两个采样周期。如果 `wechat=online`、`group=verified`，且 `lastTickMs` 和 `sampledMs` 距当前不超过 150 秒，即可接入日报。`worker_ok` 只代表进程心跳或计划已结束。还要看 `phase`、告警和对应日期的回执。
+以上为长期模式。有限计划只启动 `docker compose up -d sender monitor notify`，跳过续期检查。等一到两个采样周期。如果 `wechat=online`、`group=verified`，且 `lastTickMs` 和 `sampledMs` 距当前不超过 150 秒，即可接入日报。`worker_ok` 只代表进程心跳或计划已结束。还要看 `phase`、告警和对应日期的回执。
 
 ## 4　给新实例接入数据
 
@@ -171,7 +177,7 @@ docker compose run --rm --no-deps review "$DAY"
 
 ### 再开启每天 07:00
 
-确认 `first_day` 和 `last_day` 覆盖预定日期、群名无误、上游已定时供数。在 `plan.toml` 把 `scheduled` 改成 `true`，仅保留需要的通道。
+确认授权日期覆盖预定日期、群名无误、上游已定时供数。在 `plan.toml` 把 `scheduled` 改成 `true`，仅保留需要的通道。
 
 ```sh
 docker compose --profile manual stop manual
@@ -179,11 +185,13 @@ docker compose up -d --force-recreate sender monitor
 docker compose exec -T sender python -IB /app/run_trial.py status
 ```
 
-若需同时开启两种方式，两个开关都设为 `true`，使用上面的三服务重建命令。配置只在启动时读取，切换开关、日期、挂载或令牌后要重建相关容器。若在 07:00 至 07:30 之间开启，可能立即发出昨日的日报。**计划到期后不会自动续发。**
+若需同时开启两种方式，两个开关都设为 `true`，使用上面的三服务重建命令。计划只在启动时读取。切换开关、日期、挂载后重建相关容器，修改群或账号还需重新绑定。长期计划的自动换证不需要重启。若在 07:00 至 07:30 之间开启，可能立即发出昨日的日报。**长期计划持续运行，有限计划到期后停止。**
 
 第一天验收时，核查群内只有一份昨日日报，标题日期、站点、电量、次数与金额和上游逐项一致。再看监控中该日的 `kind=scheduled` 和 `state=accepted`。若只有 `manual` 记录，仍需验证定时路径。
 
 ## 6　已有数据平台的接入协议
+
+文件模式可直接跳过这一节。接入自己的数据平台时，请按下列契约实现服务。公开仓库提供机器人、部署工具和接口说明，平台前后端由接入方提供。
 
 在 `source="platform"` 下由本机数据服务提供两个只读接口。基地址固定为 `http://127.0.0.1:3011/production/api/integration/`。响应均须为 HTTP 200、`Content-Type: application/json`、`Cache-Control: no-store`，禁止重定向和重复字段。
 
@@ -202,10 +210,10 @@ docker compose exec -T sender python -IB /app/run_trial.py status
 
 ### 监控与人工确认
 
-- 数据平台把 `runtime/export/` 作为只读目录挂载，使用 `JIEDIAN_PRODUCTION_DAILY_CLOUD_FILE` 指向其中的 `status.json`。配置 `JIEDIAN_PRODUCTION_DAILY_GROUP_NAME` 和 `JIEDIAN_PRODUCTION_DAILY_GROUP_SHA256`，分别核对群名与经确认的绑定摘要。状态文件原子替换，需要挂载目录来看到更新。
-- 平台服务使用 UID/GID 1000，把 `runtime/bridge/` 挂载到 `/run/evcs-trial/`。管理员登录后 `GET daily-trial?date=YYYY-MM-DD` 获取日期、接收群、正文和短期票据。确认时 `POST daily-trial` 只含 `date`、`ticket`。原平台用进程随机密钥对按换行连接的群名、日期、正文 SHA-256、过期毫秒做 HMAC-SHA256，票据最多 5 分钟，重启后须重读。
+- 将 `runtime/export/` 以只读目录挂载到数据平台，读取其中的 `status.json`。校验预先核准的群名和绑定摘要 `targetHash`，并核对最新采样和心跳。状态文件采用原子替换，因此应挂载整个目录。
+- 如需网页确认，平台以 UID/GID 1000 访问只读挂载的 `runtime/bridge/`。管理员登录后预览营业日、群名和正文，确认时只提交日期和短期票据。建议在平台服务端将票据绑定到日期、群、正文 SHA-256、运行模式和过期时间，五分钟内有效。确认前重新鉴权、核对内容和发送窗口。
 - 平台验票后向 `manual.sock` 写单行 JSON，如 `{"date":"2030-05-31","hash":"<正文UTF-8的64位小写SHA256>","expires":<过期毫秒>}`。末尾一个 LF，整帧小于 512 字节。写完半关闭写端，再读一行 `{"state":"accepted"}` 等结果。桥检查对端 UID、有效期、业务键、两本账和最新正文。
-- 现网数据平台的 `daily-cloud.ts`、`daily-trial.ts` 仍有原试发日期、群和旧回执处理逻辑。移植前需替换为新项目配置，核对站点、权限和前端预览。此仓库提供微信侧实现、契约与独立文件入口，原平台 UI 和后端需由新项目提供。不要将 3011、6174 或套接字发布到公网。
+- 部署前请核对场站、权限和前端预览。不要把 3011、6174 或确认套接字暴露到公网。
 
 ## 7　防重、巡检和异常处理
 
@@ -221,16 +229,16 @@ HTTP 202 表示微信连接服务接收了请求。程序校验回执中的账�
 | `failed`、`missed` | 失败或错过窗口。检查专号、数据及时钟，记录原因。系统不会跨窗口自动补发 |
 | `reserved`、`changed`、`blocked` | 定时任务占用、正文已变化或确认条件不满足。检查日程、预览版本、权限和时效 |
 | `platform_not_ready`、`data_not_ready` | 检查监控新鲜度、上游状态、站点顺序、金额等式、核验时间、标题和末尾换行 |
-| `check_wechat`、`probe`、`group`、`worker`、`ledger` | 分别核查专号掉线、令牌、群身份、进程心跳和 SQLite 挂载。令牌过期或改群须重新绑定 |
+| `check_wechat`、`probe`、`group`、`worker`、`ledger` | 分别核查专号掉线、令牌、群身份、进程心跳和 SQLite 挂载。长期模式先核查续期服务。更换接收群需重新绑定 |
 
 ```sh
-docker compose --profile manual ps
+docker compose --profile manual --profile continuous ps
 docker compose logs --tail=30 sender monitor
 docker compose exec -T sender python -IB /app/run_trial.py status
 python3 -m json.tool runtime/export/status.json
 ```
 
-`status.json` 保留受限的任务、告警及恢复时间，最多各 100 条。`receiptVerified=false` 表示监控以发送端账本为依据，读令牌不额外查发送接口。独立文件模式提供本地状态文件，需自行接入值班系统才能主动通知人员。
+`status.json` 保留受限的任务、告警及恢复时间，最多各 100 条。`receiptVerified=false` 表示监控以发送端账本为依据，读令牌不额外查发送接口。独立通知服务另存告警记录。第 8 节说明如何单独选择外部渠道。
 
 ### 停发、续期与迁移
 
@@ -241,7 +249,7 @@ docker compose --profile manual stop sender manual
 ```
 
 - **重新登录**　保持暂停，执行 `python3 -B ops/setup.py login`。复登原专号后，先在两个开关关闭时启动发送进程与监控，检查身份和回执，再恢复计划。
-- **续期**　最后一个营业日次日 07:30 停止新提交，07:40 结束定时回执检查，09:15 两个运行令牌到期。若要延长，停发并核对旧记录。用下方命令列出授权，逐个核对本实例生成的 `wx-daily-…-reader` 和 `wx-daily-…-binding`，按对应 ID 撤销。不要撤销其他服务的令牌。将两个旧授权文件移到仓库外受保护的归档位置，更新计划，重新 `bind`。同一绑定保留原账本。
+- **有限计划续期**　最后一个营业日次日 07:30 停止新提交，07:40 结束定时回执检查，09:15 两个运行令牌到期。若要延长，停发并核对旧记录。用下方命令列出授权，逐个核对本实例生成的 `wx-daily-…-reader` 和 `wx-daily-…-binding`，按对应 ID 撤销。不要撤销其他服务的令牌。将两个旧授权文件移到仓库外受保护的归档位置，更新计划，重新 `bind`。同一绑定保留原账本。
 - **换服务器**　先停旧端并核清在途状态。对同一个专号和群，冷备并恢复整个 `runtime/records/`，保留属主与权限，再在新机用自己的授权重新登录和核验。不要并行运行两套指向同一群的任务。全新的专号与群使用全新的运行目录。
 - **回退**　保存当前代码版本和账本备份，回到已验证的同机版本后先关开关重建容器，核对账本与监控再恢复。不要删除 SQLite、回滚至过期账本、修改业务键或将仓库根目录的旧版调度器同时启用。
 
@@ -255,10 +263,57 @@ docker compose exec -T hub wx --json --token-file /run/secrets/wechat-api-token 
 
 | 位置 | 用途 |
 |---|---|
-| `runtime/private/owner` | 仅限 Hub 管理的根令牌，UID 10001，0400 |
-| `runtime/private/{binding,reader}.json` | 分别为读发和只读，UID 24362，0400。监控不挂载读发凭据 |
+| `runtime/private/owner` | 仅由 Hub 与独立续期进程使用的管理令牌，UID 10001，0400 |
+| `runtime/private/sender/binding.json`、`runtime/private/monitor/reader.json` | 分别为读发和只读，UID 24362，0400。监控不挂载读发凭据 |
 | `runtime/wx-data/`、`runtime/wx-cache/` | 此实例的微信资料，禁止复制给另一项目 |
 | `runtime/records/` | `outbox.sqlite` 与 `manual-web.sqlite`，冷备后妥善保护 |
 | `runtime/input/`、`runtime/bridge/`、`runtime/export/` | 本地快照、确认套接字、状态导出，权限 2750，属主 24362、属组 1000。不要给无关用户相同的访问权限 |
 
 交给另一团队时只分享这一版本的源码包和本文。不要打包运行中的目录、二维码、真实快照、`plan.toml`、私钥或 `runtime/`。镜像从指定注册表获取，仓库不分发微信客户端或第三方镜像。
+
+## 8　长期运行、自动续期与独立告警
+
+### 从旧版 46930fc 升级
+
+**首次切换仅做一次。** 新版把发送、监控凭据分开挂载，旧版的单文件挂载无法读到原子替换后的新令牌。避开 07:00 至 07:30，使用原服务器、原实例目录和原 Compose 项目名。在操作前确认所属专号和群，不要新起第二套定时进程。
+
+1. 查看原回执，确认没有待核对的在途请求。在旧版 `cloud/` 执行 `docker compose --profile manual stop sender manual monitor`，保留 Hub 会话。将运行目录、计划和原版本冷备到仅管理员可访问的位置。不要删除账本。
+2. 在同一项目更新受信任的源码。Git 用户可在仓库根目录执行 `git pull --ff-only origin main` 后回到 `cloud/`。执行 `sh ops/test.sh`，再执行 `python3 -B ops/setup.py init` 建立分权目录。已存在且权限正确的 owner 和账本将保留。
+3. 在 `plan.toml` 设置 `continuous = true`，删除 `last_day`。保留原有首日、专号、接收群、站点和数据源，先关闭 `scheduled` 及 `manual`。用 `python3 -IB app/example.py` 验证配置。不要把密钥填进计划。
+4. 核对旧授权。旧版两个文件 `runtime/private/binding.json`、`runtime/private/reader.json` 要移到仓库外的受保护位置，禁止同时保留两套在用配置。确认原专号在线后，执行 `python3 -B ops/setup.py bind` 重新核对群并生成两枚有期限的令牌。令牌按账号限定，群限制由应用执行。原会话有效时无需重扫。
+5. 按第 3.3 节启动长期服务，核验身份、历史记录和续期状态。验证通过后按第 7 节按 ID 撤销确认为本实例旧版的授权。按第 5 节恢复有授权的发送方式，检查 `renew`、`sender`、`monitor`、`notify` 都在运行。若回退，须恢复有效的旧版授权或重新签发，不能使用已撤销的令牌。
+
+使用平台接口的团队应先让上游识别长期状态和续期告警，再切换发送端。同一接收群只保留一个调度器。
+
+### 授权生命周期
+
+- **长期计划没有最后一天。** 每天判断当天是否可发，只保留最近 90 个已结束营业日用于漏发检查，监控摘要最多展示 100 条，原始投递账本不按 90 天删除。令牌、截止日和微信扫码是三件独立的事。
+- `renew` 使用本机管理令牌，每小时检查一次。发送和只读令牌各有效 30 天，剩余不超过 7 天时自动签发新令牌。校验账号、权限范围、到期时间和新令牌可读性后，在各自目录里原子替换。原授权在其原到期日失效。程序按轮次重读文件，不需要定期停机或人工 `bind`。
+- 续期失败保留原文件。已取得但尚未验证的授权会暂存在受限文件中，避免连续发证。若发证响应丢失，按同一标签查原授权并冷却。剩余不超过 3 天或无法确认期限会产生 `renewal` 告警。若令牌已经过期，恢复 Hub、管理员令牌及原账号在线状态后可以再次续期。不要修改到期时间字段来绕过验证。
+- `renew` 能签发授权，只给这一个辅助服务挂载管理令牌和两份可写的独立凭据目录，不挂载 Docker 套接字。常规发送、手动桥和监控各自只有所需的只读凭据。停用整个实例时应同时停止 `renew`，核对管理员接口中的 `wx-monitor-*`、`wx-sender-*` 和首次绑定时的授权，按 ID 撤销本实例尚有效的授权。
+- 平台状态文件的长期字段为 `continuous=true`、`scheduled`、`manual`、`tokenExpiryMs`。末项为两枚令牌较早到期的 Unix 毫秒，未知时为 `null`。长期状态不再受旧版试发日期约束。自建平台需同步识别 `renewal` 告警、动态次日时段和手动确认票据截止条件。
+
+```sh
+docker compose --profile continuous ps
+docker compose logs --tail=30 renew monitor notify
+docker compose exec -T renew python -IB /app/renew.py --check
+docker compose exec -T notify python -IB /app/notify.py status
+# 仅排障时立即检查并按阈值续期，不触发日报
+docker compose exec -T renew python -IB /app/renew.py --once
+```
+
+### 掉线、恢复与通知
+
+监控定期核实专号在线状态和群身份。确认离线时，平台显示 `wechat` 告警。读授权异常或监控过期记为 `probe` 或监控中断，不把无法判断当作微信退出。需要手机确认时，按第 7 节暂停并执行 `login`。自动续期不会代替手机扫码。
+
+**默认外发关闭。** 独立的 `notify` 容器使用 `network_mode: none`，不挂载微信令牌和日报目录，只读 `status.json`，只在 `runtime/notifications/alerts.sqlite` 留存事件。掉线、恢复和续期变化持续约 60 秒才登记，监控异常持续约 90 秒才登记。状态不变时不重复登记，重启保留记录，既往本地记录不会在开通外发后补发。独立通知本身也依赖主机运行，整机断电应由机外监控发现。
+
+只有明确获准接入接收方后，才在 `runtime/channel/notify.json` 写入双方约定的 HTTPS 地址 `url` 和至少 32 个字符的随机共享密钥 `secret`，属主设为 `24363:24363`、权限 `0400`。不要把文件放进 Git。授权启用的操作如下。
+
+```sh
+docker compose -f compose.yaml -f notify.external.example up -d --force-recreate notify
+# 关闭外发并恢复本地记录模式
+docker compose -f compose.yaml up -d --force-recreate notify
+```
+
+接收端仅收到 `id`、`code`、`phase`、`at`（Unix 秒）和固定提示 `message`，不含经营数字、群名或凭据。校验 `X-Daily-Signature`，其值为使用共享密钥对 HTTP 原始请求体计算的 HMAC-SHA256 小写十六进制摘要。使用 `Idempotency-Key` 去重，接收成功返回 2xx。失败最多尝试 5 次，状态变化后旧事件停止重试。通知重试与日报提交相互隔离。

@@ -1,5 +1,7 @@
 # 从 Windows 迁移发送设备
 
+> 历史方案使用占位域名 `console.example.invalid` 和合成站点。新版部署请阅读 [长期运行手册](../cloud/README.md)。如需单独维护旧版，请在私有部署副本中配置 `worker/daily_worker.py`、`worker/report_reader.py` 和 `tools/muse_probe.py` 的目标域名，以及 `worker/daily_sender.py` 的站点映射。完成配置后再执行网络检查。
+
 ## 1. 确定运行位置
 
 首选组织可管理的常开 Linux 主机，建议独立非特权用户、受保护的持久卷、稳定的出口和可信系统时钟。也可用长期保持当前用户登录的 Windows 电脑。不要默认将微信聊天资料放到共享业务服务器或第三方智能体的文件区。
@@ -32,13 +34,13 @@ python3 -B -X utf8 worker/bootstrap.py check
 
 ## 3. 接入现有服务器
 
-将绑定程序输出的两个摘要经授权变更步骤交给平台管理员。原始令牌始终保留在新设备。配置切换前留存旧摘要的安全备份。
+将绑定程序输出的两个摘要经授权变更步骤交给平台管理员。原始令牌始终保留在新设备。配置切换前留存旧摘要的安全备份。表中为公开版示例变量名，需映射到各自平台的配置项。
 
 | 服务器配置 | 作用 |
 |---|---|
-| JIEDIAN_PRODUCTION_DAILY_AGENT_SHA256 | 新设备独立访问凭据的 SHA-256 |
-| JIEDIAN_PRODUCTION_DAILY_GROUP_SHA256 | 已核实的专号与群会话绑定摘要 |
-| JIEDIAN_PRODUCTION_DAILY_LIVE_TARGET | 演练期间保持未设置 |
+| EVCS_DAILY_AGENT_SHA256 | 新设备独立访问凭据的 SHA-256 |
+| EVCS_DAILY_GROUP_SHA256 | 已核实的专号与群会话绑定摘要 |
+| EVCS_DAILY_LIVE_TARGET | 演练期间保持未设置 |
 
 只需要现有的 `POST /daily-sender/v1`。轮询动作 poll 只领取平台分派的任务，result 仅回传该任务的结果。服务端不允许通过此凭据变更工作台配置。更换设备时必须切换平台摘要，否则新设备会收到 401 或 403。不要把摘要当令牌输入。
 

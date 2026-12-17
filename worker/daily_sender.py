@@ -8,7 +8,7 @@ import re
 from report_reader import ReportError
 
 BEIJING = timezone(timedelta(hours=8))
-STATIONS = (("0112003", "垚鑫"), ("0112002", "龙泉湖"))
+STATIONS = (("A01", "东区"), ("B02", "西区"))
 
 
 @dataclass(frozen=True)

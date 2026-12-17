@@ -22,11 +22,13 @@ if __name__ == "__main__":
 from settings import PLAN
 
 READER = Path("/run/secrets/reader.json")
+HISTORY = Path("/run/secrets/history.json")
 RECORDS = Path("/records")
 OUTPUT = Path("/export/status.json")
 BEIJING = timezone(timedelta(hours=8))
 EXPIRE_MS = 150_000
 WINDOW_MS = 30 * 60 * 1000
+RENEWAL_MS = 3 * 24 * 60 * 60 * 1000
 JOB_STATES = {"pending", "accepted", "failed", "uncertain", "missed"}
 ALERT_CODES = {
     "worker",
@@ -41,6 +43,7 @@ ALERT_CODES = {
     "uncertain",
     "missed",
     "collector",
+    "renewal",
 }
 SOURCE_ERROR = (
     OSError,
@@ -82,7 +85,11 @@ def validate(c):
         and set(c) == {"account", "name", "expiry", "own", "thread", "token", "target"}
     )
     require(c["account"] == PLAN.account and c["name"] == PLAN.room)
-    require(type(c["expiry"]) is int and c["expiry"] == PLAN.expiry)
+    require(type(c["expiry"]) is int)
+    if PLAN.continuous:
+        require(10**9 <= c["expiry"] < 10**10)
+    else:
+        require(c["expiry"] == PLAN.expiry)
     require(type(c["own"]) is str and c["own"].strip() == c["own"] and c["own"])
     require(
         type(c["thread"]) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,247}@chatroom", c["thread"])
@@ -92,15 +99,34 @@ def validate(c):
     return c
 
 
+def read_small(path, limit, *, secret=False):
+    """Pin the inode while a credential or its public expiry may be rotating."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    require(stat.S_ISREG(path.lstat().st_mode))
+    with os.fdopen(os.open(path, flags), "rb") as f:
+        meta = os.fstat(f.fileno())
+        require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= limit)
+        if secret:
+            require(meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o400)
+        data = f.read(limit + 1)
+        require(len(data) == meta.st_size)
+        return data
+
+
 def credentials():
-    meta = READER.lstat()
-    require(
-        stat.S_ISREG(meta.st_mode)
-        and meta.st_uid == os.getuid()
-        and stat.S_IMODE(meta.st_mode) == 0o400
-        and meta.st_size <= 16384
-    )
-    return validate(json.loads(READER.read_bytes(), object_pairs_hook=unique))
+    return validate(json.loads(read_small(READER, 16384, secret=True), object_pairs_hook=unique))
+
+
+def earliest_expiry(path, reader, instant):
+    if reader is None:
+        return None
+    try:
+        seconds = read_small(path, 10)
+        require(re.fullmatch(rb"[1-9][0-9]{9}", seconds))
+        require(int(seconds) <= instant.timestamp() or PLAN.accepts_expiry(int(seconds), instant))
+    except SOURCE_ERROR:
+        return None
+    return min(reader.c["expiry"], int(seconds)) * 1000
 
 
 class Reader:
@@ -131,13 +157,17 @@ class Reader:
     def online(self):
         obj = self.get("")
         require(obj["id"] == self.c["account"] and type(obj["authenticated"]) is bool)
-        if not obj["authenticated"] or obj.get("connection") != "online":
+        if not obj["authenticated"]:
             return False
         require(obj["ownUsername"] == self.c["own"])
-        return obj["profileRecoveryPending"] is False and obj["incomingTransport"] in (
-            "native_push",
-            "heartbeat_polling",
+        if obj.get("connection") == "offline":
+            return False
+        require(
+            obj["connection"] == "online"
+            and obj["profileRecoveryPending"] is False
+            and obj["incomingTransport"] in ("native_push", "heartbeat_polling")
         )
+        return True
 
     def member(self):
         obj = self.get("/groups/" + quote(self.c["thread"], safe=""))
@@ -149,6 +179,34 @@ class Reader:
         )
 
 
+def validate_job(j, sampled):
+    require(type(j) is dict)
+    keys = {"date", "kind", "state", "createdMs", "updatedMs", "receiptVerified"}
+    if "legacy" in j:
+        keys.add("legacy")
+        require(j["legacy"] is True and j["kind"] == "manual" and j["state"] == "accepted")
+    require(set(j) == keys)
+    require(j["state"] in JOB_STATES and j["kind"] in ("manual", "scheduled") and day(j["date"]))
+    require(stamp(j["createdMs"]) <= stamp(j["updatedMs"]) <= sampled)
+    require(j["receiptVerified"] is False)
+    require(j["state"] != "missed" or j["kind"] == "scheduled")
+
+
+def read_history(path, now):
+    """Two externally verified, redacted receipts from the previous room, if migrated."""
+    try:
+        raw = read_small(path, 4096)
+    except FileNotFoundError:
+        return []
+    jobs = json.loads(raw, object_pairs_hook=unique)
+    require(type(jobs) is list and len(jobs) == 2)
+    for j in jobs:
+        validate_job(j, now)
+        require(j.get("legacy") is True)
+    require(jobs[0]["date"] != jobs[1]["date"])
+    return jobs
+
+
 def load_previous(path, target, now):
     """Validate fields preserved during temporary ledger outages."""
     if not path.exists():
@@ -156,26 +214,19 @@ def load_previous(path, target, now):
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_size <= 131072)
     prev = json.loads(path.read_bytes(), object_pairs_hook=unique)
-    require(type(prev) is dict and prev["schema"] == 1 and prev["targetHash"] == target)
+    require(type(prev) is dict and prev["schema"] == 1)
+    require(re.fullmatch(r"[a-f0-9]{64}", prev["targetHash"]))
+    require(target is None or prev["targetHash"] == target)
     sampled = stamp(prev["sampledMs"])
     require(sampled <= now and (prev["lastTickMs"] is None or stamp(prev["lastTickMs"]) <= sampled))
     require(type(prev["jobs"]) is list and type(prev["alerts"]) is list)
     require(len(prev["jobs"]) <= 100 and len(prev["alerts"]) <= 100)
     seen = set()
     for j in prev["jobs"]:
-        require(
-            type(j) is dict
-            and set(j) == {"date", "kind", "state", "createdMs", "updatedMs", "receiptVerified"}
-        )
-        require(
-            j["state"] in JOB_STATES and j["kind"] in ("manual", "scheduled") and day(j["date"])
-        )
-        ident = j["kind"], j["date"]
+        validate_job(j, sampled)
+        ident = j["kind"], j["date"], j.get("legacy", False)
         require(ident not in seen)
         seen.add(ident)
-        require(stamp(j["createdMs"]) <= stamp(j["updatedMs"]) <= sampled)
-        require(j["receiptVerified"] is False)
-        require(j["state"] != "missed" or j["kind"] == "scheduled")
     for a in prev["alerts"]:
         require(type(a) is dict and set(a) == {"date", "code", "startedMs", "recoveredMs"})
         require(a["code"] in ALERT_CODES and (a["date"] is None or day(a["date"])))
@@ -197,8 +248,13 @@ def read_ledger(path, kind, target, now):
             ).fetchone()
             require(type(t) is int and stamp(t * 1000) <= now + 5000 and type(state) is str)
             tick = (min(t * 1000, now), state)
-        rows = db.execute("""SELECT business_key, status, created, updated, receipt, content_hash
-                             FROM deliveries ORDER BY updated DESC, business_key DESC LIMIT 100""").fetchall()
+        # Sort scheduled jobs by their ISO business day so an old receipt update
+        # cannot displace a day in the active 90-day window.
+        order = "business_key DESC" if kind == "scheduled" else "updated DESC, business_key DESC"
+        rows = db.execute(
+            "SELECT business_key, status, created, updated, receipt, content_hash "
+            "FROM deliveries ORDER BY " + order + " LIMIT 100"
+        ).fetchall()
     jobs = {}
     for key, state, created, updated, ref, content_hash in rows:
         require(type(key) is str)
@@ -268,39 +324,72 @@ def incidents(old, issues, now):
                 a["recoveredMs"] = now
     for code, d in sorted(new, key=lambda pair: (pair[0], pair[1] or "")):
         records.append(dict(code=code, date=d, startedMs=now, recoveredMs=None))
-    return sorted(records, key=lambda a: (a["recoveredMs"] is None, a["startedMs"]), reverse=True)[
-        :100
-    ]
+    # Keep open account-wide incidents visible even during a prolonged data outage.
+    return sorted(
+        records,
+        key=lambda a: (
+            a["recoveredMs"] is None,
+            a["recoveredMs"] is None and a["date"] is None,
+            a["startedMs"],
+        ),
+        reverse=True,
+    )[:100]
 
 
 class Observer:
-    def __init__(self, reader, records=RECORDS, output=OUTPUT):
-        self.reader = reader
-        self.target = reader.c["target"]
-        self.records, self.output = records, output
+    def __init__(self, records=RECORDS, output=OUTPUT, history=HISTORY, reader_factory=None):
+        self.reader_factory = reader_factory or (lambda: Reader(credentials()))
+        self.target = None
+        self.records, self.output, self.history = records, output, history
+        self.migrated = []
+        self.history_expected = False
+        self.end_ms = None if PLAN.continuous else int(PLAN.end.timestamp()) * 1000 + 600_000
+
+    def collect(self, now):
+        active = self.end_ms is None or now < self.end_ms
+        instant = datetime.fromtimestamp(now / 1000, BEIJING)
         self.windows = {
             d.isoformat(): int(
                 datetime.combine(d + timedelta(days=1), wall_time(7), BEIJING).timestamp()
             )
             * 1000
-            for d in PLAN.days
+            for d in PLAN.recent(instant.date())
         }
-        self.end_ms = int(PLAN.end.timestamp()) * 1000 + 10 * 60 * 1000
-
-    def collect(self, now):
         issues = set()
+        # Rotate in place, but never accept a different identity or reuse stale authorization.
+        try:
+            reader = self.reader_factory()
+            require(self.target is None or reader.c["target"] == self.target)
+            expiry = reader.c["expiry"]
+            require(expiry <= instant.timestamp() or PLAN.accepts_expiry(expiry, instant))
+            self.target = reader.c["target"]
+        except SOURCE_ERROR:
+            reader = None
         try:
             old = load_previous(self.output, self.target, now)
         except SOURCE_ERROR:
             old = {}
             issues.add(("error", None))
+        # On a cold start without credentials, an earlier valid sample can only identify
+        # the ledger to report as unavailable. It never authorizes a network request.
+        target = self.target or old.get("targetHash")
+        require(target)
+
+        extra = {}
+        if PLAN.continuous:
+            expiry = earliest_expiry(self.records / "sender-expiry", reader, instant)
+            extra = dict(
+                continuous=True, scheduled=PLAN.scheduled, manual=PLAN.manual, tokenExpiryMs=expiry
+            )
+            if expiry is None or expiry - now <= RENEWAL_MS:
+                issues.add(("renewal", None))
 
         wechat, group = "unknown", "unknown"
         try:
-            require(now < self.reader.c["expiry"] * 1000)
-            if self.reader.online():
+            require(reader is not None and now < reader.c["expiry"] * 1000)
+            if reader.online():
                 wechat = "online"
-                group = "verified" if self.reader.member() else "mismatch"
+                group = "verified" if reader.member() else "mismatch"
                 if group == "mismatch":
                     issues.add(("group", None))
             else:
@@ -310,18 +399,35 @@ class Observer:
             issues.add(("probe", None))
 
         last = old.get("lastTickMs")
-        jobs = {(j["kind"], j["date"]): j for j in old.get("jobs", ())}
+        # Keep the old room outside the active ledger index. A receipt there must not
+        # reserve a day, close a current alarm, or mask a same-day job in this room.
+        self.history_expected |= any(j.get("legacy") for j in old.get("jobs", ()))
+        try:
+            migrated = read_history(self.history, now)
+            require(migrated or not self.history_expected)
+            if migrated:
+                migrated.sort(key=lambda j: j["date"])
+                require(not self.migrated or self.migrated == migrated)
+                self.migrated = migrated
+                self.history_expected = True
+        except SOURCE_ERROR:
+            issues.add(("ledger", None))
+        jobs = {
+            (j["kind"], j["date"]): j
+            for j in old.get("jobs", ())
+            if not j.get("legacy") and (j["state"] != "missed" or j["date"] in self.windows)
+        }
         tick = None
         for kind, name in (("scheduled", "outbox.sqlite"), ("manual", "manual-web.sqlite")):
             path = self.records / name
             try:
                 if kind == "manual" and not path.exists() and not any(k[0] == kind for k in jobs):
                     continue  # Manual confirmation is optional.
-                current, rows = read_ledger(path, kind, self.target, now)
+                current, rows = read_ledger(path, kind, target, now)
                 if current:
                     tick = current
                     last, state = tick
-                    if now < self.end_ms and now - last <= EXPIRE_MS:
+                    if active and now - last <= EXPIRE_MS:
                         cause = {
                             "platform_not_ready": "platform",
                             "data_not_ready": "data",
@@ -349,7 +455,7 @@ class Observer:
                 issues.add(("ledger", None))
 
         stale = not last or now - last > EXPIRE_MS
-        if now < self.end_ms and stale:
+        if active and stale:
             issues.add(("worker", None))
         # Do not resolve an incident just because its source has become unreadable.
         for a in old.get("alerts", ()):
@@ -359,7 +465,7 @@ class Observer:
             if (
                 (code == "wechat" and wechat == "unknown")
                 or (code == "group" and group == "unknown")
-                or (code in ("data", "platform") and now < self.end_ms and (not tick or stale))
+                or (code in ("data", "platform") and active and (not tick or stale))
             ):
                 issues.add((code, a["date"]))
         if tick and PLAN.scheduled:
@@ -379,20 +485,22 @@ class Observer:
             jobs.values(),
             key=lambda j: (j["kind"] == "scheduled" and j["date"] in self.windows, j["updatedMs"]),
             reverse=True,
-        )[:100]
+        )[: 100 - len(self.migrated)]
+        ordered.extend(self.migrated)
         ordered.sort(key=lambda j: j["updatedMs"], reverse=True)
         for j in ordered:
             if j["state"] in ("missed", "failed", "uncertain"):
                 issues.add((j["state"], j["date"]))
         return dict(
             schema=1,
-            targetHash=self.target,
+            targetHash=target,
             sampledMs=now,
             lastTickMs=last,
             wechat=wechat,
             group=group,
             jobs=ordered,
             alerts=incidents(old, issues, now),
+            **extra,
         )
 
     def publish(self, now):
@@ -425,11 +533,7 @@ def main():
         return 2
     os.umask(0o077)
     sys.addaudithook(restrict)
-    try:
-        observer = Observer(Reader(credentials()))
-    except Exception:
-        print("reader unavailable", flush=True)
-        return 1
+    observer = Observer()
     while True:
         before = time.monotonic()
         signal.alarm(29)

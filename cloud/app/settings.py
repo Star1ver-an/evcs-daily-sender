@@ -1,4 +1,4 @@
-"""One finite plan shared by the sender, bridge, observer and bootstrap."""
+"""Shared delivery plan shared by the sender, bridge, observer and bootstrap."""
 
 import re
 import tomllib
@@ -32,7 +32,8 @@ def cutoff(day):
 class Plan:
     account: str
     room: str
-    days: tuple[date, ...]
+    first_day: date
+    last_day: date | None
     scheduled: bool
     manual: bool
     source: str
@@ -40,32 +41,63 @@ class Plan:
     optional: frozenset[str]
 
     @property
+    def continuous(self):
+        return self.last_day is None
+
+    def covers(self, day):
+        return (
+            day is not None and self.first_day <= day and (self.continuous or day <= self.last_day)
+        )
+
+    def recent(self, today):
+        # Bound the status projection, never the lifetime of an active schedule.
+        last = today - timedelta(days=1)
+        if self.last_day is not None:
+            last = min(self.last_day, last)
+        count = min(90, (last - self.first_day).days + 1)
+        return tuple(last - timedelta(days=i) for i in reversed(range(count)))
+
+    @property
+    def days(self):
+        # Compatibility for short fixed-plan fixtures. Schedulers use covers() and recent().
+        return self.recent(self.last_day + timedelta(days=1)) if self.last_day else ()
+
+    def accepts_expiry(self, expiry, now):
+        if type(expiry) is not int:
+            return False
+        return (
+            now.timestamp() < expiry <= now.timestamp() + 31 * 86400
+            if self.continuous
+            else expiry == self.expiry
+        )
+
+    @property
     def start(self):
-        return datetime.combine(self.days[0], time.min, BEIJING)
+        return datetime.combine(self.first_day, time.min, BEIJING)
 
     @property
     def end(self):
-        return cutoff(self.days[-1])
+        return None if self.continuous else cutoff(self.last_day)
 
     @property
     def expiry(self):
         # Allow receipt/status checks beyond the last send window. Seconds, not ms.
-        return int((self.end + timedelta(minutes=105)).timestamp())
+        return None if self.continuous else int((self.end + timedelta(minutes=105)).timestamp())
 
 
 def parse(cfg):
-    require(
-        set(cfg)
-        == {"account", "room", "first_day", "last_day", "scheduled", "manual", "source", "stations"}
-    )
+    continuous = cfg.get("continuous", False)
+    require(type(continuous) is bool)
+    fields = {"account", "room", "first_day", "scheduled", "manual", "source", "stations"}
+    if not continuous:
+        fields.add("last_day")
+    require(set(cfg) - {"continuous"} == fields)
     require(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", label(cfg["account"])))
     require(type(cfg["scheduled"]) is bool and type(cfg["manual"]) is bool)
     require(cfg["source"] in ("files", "platform"))
-    first, last = cfg["first_day"], cfg["last_day"]
-    require(type(first) is type(last) is date and first <= last < date.max)
-    count = (last - first).days + 1
-    require(count <= 90)  # bounded by the 100-row status projection
-    days = tuple(first + timedelta(days=i) for i in range(count))
+    first, last = cfg["first_day"], cfg.get("last_day")
+    require(type(first) is date and first < date.max)
+    require(continuous or (type(last) is date and first <= last < date.max))
     rows = cfg["stations"]
     require(type(rows) is list and 1 <= len(rows) <= 32)
     for s in rows:
@@ -80,7 +112,8 @@ def parse(cfg):
     return Plan(
         cfg["account"],
         label(cfg["room"]),
-        days,
+        first,
+        last,
         cfg["scheduled"],
         cfg["manual"],
         cfg["source"],

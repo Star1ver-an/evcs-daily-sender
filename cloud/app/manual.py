@@ -30,7 +30,12 @@ ROOM = PLAN.room
 EXPIRY = PLAN.expiry
 START = PLAN.start
 END = PLAN.end
-SLOTS = {day: cutoff(day) for day in PLAN.days} if PLAN.scheduled else {}
+
+
+def reserved(now, day):
+    return PLAN.scheduled and PLAN.covers(day) and now < cutoff(day)
+
+
 HASH = re.compile(r"[a-f0-9]{64}")
 
 
@@ -60,7 +65,13 @@ def clock():
 
 def allowed(now, day, expires):
     remaining = expires - int(now.timestamp() * 1000)
-    return PLAN.manual and START <= now < END and day < now.date() and 0 < remaining <= 310000
+    return (
+        PLAN.manual
+        and PLAN.start <= now
+        and (PLAN.end is None or now < PLAN.end)
+        and day < now.date()
+        and 0 < remaining <= 310000
+    )
 
 
 def parse(data):
@@ -91,7 +102,7 @@ class ManualHub(AgentWechat):
             config["name"] == ROOM
             and config["account"] == PLAN.account
             and type(config["expiry"]) is int
-            and config["expiry"] == EXPIRY
+            and PLAN.accepts_expiry(config["expiry"], clock())
         )
         super().__init__(
             config["token"],
@@ -101,6 +112,7 @@ class ManualHub(AgentWechat):
             group_name=ROOM,
         )
         require(config["target"] == self.binding_hash())
+        self.expiry = config["expiry"]
         self.permit = None
 
     def check_target(self):
@@ -197,7 +209,7 @@ class Bridge:
         day, expected, expires = parse(data)
         now = clock()
         require(allowed(now, day, expires))
-        if day in SLOTS and now < SLOTS[day]:
+        if reserved(now, day):
             return "reserved"
         key = key_for(day, self.hub.binding_hash())
         auto = scheduled(self.outbox, key)
@@ -218,7 +230,8 @@ class Bridge:
             now = clock()
             return (
                 allowed(now, day, expires)
-                and (day not in SLOTS or now >= SLOTS[day])
+                and not reserved(now, day)
+                and now.timestamp() < self.hub.expiry
                 and abs(now.timestamp() * 1000 - report["asOfMs"]) <= 90000
                 and scheduled(self.outbox, key) is None
             )
@@ -238,7 +251,7 @@ class Bridge:
     def poll(self):
         # One lookup per interval, including after a restart. Never resubmit an unresolved row.
         now = clock()
-        if not START <= now < END + timedelta(minutes=10):
+        if now < PLAN.start or (PLAN.end and now >= PLAN.end + timedelta(minutes=10)):
             return
         row = self.journal.db.execute(
             """SELECT business_key,content_hash FROM deliveries
@@ -331,12 +344,16 @@ def serve():
                 signal.alarm(75)
                 if time.monotonic() >= next_poll:
                     next_poll = time.monotonic() + 30
+                    bridge.hub = client()
+                    require(bridge.hub.binding_hash() == hub.binding_hash())
                     bridge.poll()
                 try:
                     conn, _ = server.accept()
                 except TimeoutError:
                     continue
                 with conn:
+                    bridge.hub = client()
+                    require(bridge.hub.binding_hash() == hub.binding_hash())
                     handle(conn, bridge)
 
 

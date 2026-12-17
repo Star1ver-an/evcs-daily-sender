@@ -142,8 +142,8 @@ def main(argv=None):
         with _single_process(root / "worker.lock"):
             config, agent = _initialize(root) if args[0] == "init" else _check()
             print("请由数据平台管理员配置以下两项 SHA-256 摘要，并保持正式目标未启用。")
-            print("JIEDIAN_PRODUCTION_DAILY_AGENT_SHA256=" + digest(config["token"]))
-            print("JIEDIAN_PRODUCTION_DAILY_GROUP_SHA256=" + agent.binding_hash())
+            print("EVCS_DAILY_AGENT_SHA256=" + digest(config["token"]))
+            print("EVCS_DAILY_GROUP_SHA256=" + agent.binding_hash())
         return 0
     except FileExistsError:
         print("已有配置或账本，未覆盖。请用 check 复核，迁移前先处理所有未完成的原任务。")

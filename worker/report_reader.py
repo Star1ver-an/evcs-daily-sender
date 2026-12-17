@@ -5,7 +5,7 @@ from http.client import HTTPException
 import json
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPCookieProcessor, Request
 
-URL = "https://evcs-data-console.hztgwm.com/production/api/integration/daily-report?date="
+URL = "https://console.example.invalid/production/api/integration/daily-report?date="
 MAX_BYTES = 32 * 1024
 
 

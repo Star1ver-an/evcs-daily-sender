@@ -10,6 +10,7 @@ docker run --rm --network none --read-only --cap-drop ALL \
   -v "$PWD/ops:/ops:ro" -v "$PWD/plan.example:/plan.toml:ro" \
   "$image" python -B -m unittest discover -s /tests
 
+for plan in --fixed --continuous; do
 docker run --rm --network none --read-only --cap-drop ALL \
   --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --cap-add FSETID \
   --cap-add SETUID --cap-add SETGID --cap-add KILL \
@@ -20,4 +21,5 @@ docker run --rm --network none --read-only --cap-drop ALL \
   --tmpfs /records:rw,nosuid,nodev,noexec,mode=0755,size=8m \
   --tmpfs /run/secrets:rw,nosuid,nodev,noexec,mode=0755,size=8m \
   -v "$PWD/app:/app:ro" -v "$PWD/tests:/tests:ro" -v "$PWD/plan.example:/plan.toml:ro" \
-  "$image" python -IB /tests/isolated.py
+  "$image" python -IB /tests/isolated.py "$plan"
+done

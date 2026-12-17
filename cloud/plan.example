@@ -1,7 +1,9 @@
 # 这是已过期的离线样例，部署时复制为 plan.toml，再填写本地值。
 # first_day 和 last_day 是日报营业日。例如第一份要在 6 月 1 日发，则 first_day 填 5 月 31 日。
-account = "evcs-trial"
+account = "daily-lab"
 room = "演练群"
+# 长期计划设 continuous = true，保留 first_day，删除 last_day。默认所有发送关闭。
+continuous = false
 first_day = 2026-12-15
 last_day = 2026-12-17
 source = "files"    # files 或 platform

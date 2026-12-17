@@ -29,8 +29,8 @@ x-plan: &plan
   bind: {create_host_path: false}
 x-binding: &binding
   type: bind
-  source: ./runtime/private/binding.json
-  target: /run/secrets/binding.json
+  source: ./runtime/private/sender
+  target: /run/secrets
   read_only: true
   bind: {create_host_path: false}
 
@@ -79,8 +79,8 @@ services:
       - ./app:/app:ro
       - *plan
       - type: bind
-        source: ./runtime/private/reader.json
-        target: /run/secrets/reader.json
+        source: ./runtime/private/monitor
+        target: /run/secrets
         read_only: true
         bind: {create_host_path: false}
       - ./runtime/records:/records:ro
@@ -121,3 +121,41 @@ services:
       - *plan
       - ./runtime/bridge:/bridge:ro
       - ./runtime/input:/input:ro
+
+  renew:
+    <<: *python
+    profiles: ["continuous"]
+    user: "0:0"
+    cap_add: ["CHOWN", "DAC_OVERRIDE"]
+    command: ["/app/renew.py"]
+    volumes:
+      - ./app:/app:ro
+      - *plan
+      - type: bind
+        source: ./runtime/private/owner
+        target: /run/secrets/wechat-api-token
+        read_only: true
+        bind: {create_host_path: false}
+      - ./runtime/private/sender:/leases/sender
+      - ./runtime/private/monitor:/leases/monitor
+    healthcheck:
+      test: ["CMD", "python", "-IB", "/app/renew.py", "--check"]
+      interval: 30m
+      timeout: 15s
+      retries: 2
+
+  notify:
+    <<: *python
+    user: "24363:1000"
+    network_mode: none
+    command: ["/app/notify.py"]
+    volumes:
+      - ./app:/app:ro
+      - ./runtime/export:/export:ro
+      - ./runtime/notifications:/events
+      - ./runtime/channel:/channel:ro
+    healthcheck:
+      test: ["CMD", "python", "-IB", "-c", "import os,time,sys; sys.exit(0 if 0 <= time.time()-os.stat('/events/heartbeat').st_mtime <= 100 else 1)"]
+      interval: 60s
+      timeout: 8s
+      retries: 2

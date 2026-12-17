@@ -6,13 +6,14 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import date, datetime
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import observer as o
+from settings import parse
 
 
 def active(sample):
@@ -37,15 +38,20 @@ class TestObserver(unittest.TestCase):
             root / "status.json",
         )
         prepare(self.main, scheduler=True)
-        self.plan = SimpleNamespace(
-            account="sample-agent",
-            room="sample-room",
-            scheduled=True,
-            manual=True,
-            days=(date(2032, 2, 29), date(2032, 3, 1)),
-            end=datetime(2032, 3, 2, 7, 30, tzinfo=o.BEIJING),
+        self.history = root / "history.json"
+        self.sender_expiry = root / "sender-expiry"
+        self.plan = parse(
+            dict(
+                account="sample-agent",
+                room="sample-room",
+                scheduled=True,
+                manual=True,
+                source="files",
+                stations=[dict(id="sample", name="fixture", omit_if_empty=False)],
+                first_day=date(2032, 2, 29),
+                last_day=date(2032, 3, 1),
+            )
         )
-        self.plan.expiry = int(self.plan.end.timestamp()) + 3600
         self.enterContext(patch.object(o, "PLAN", self.plan))
         own, thread = "fixture-self", "fixture-room@chatroom"
         self.c = dict(
@@ -74,7 +80,7 @@ class TestObserver(unittest.TestCase):
             isInGroup=True,
         )
         self.reader.get = lambda suffix: self.profile if not suffix else self.group
-        self.watch = o.Observer(self.reader, root, self.status)
+        self.watch = o.Observer(root, self.status, self.history, lambda: self.reader)
         self.day = self.plan.days[0].isoformat()
         self.now = int(datetime(2032, 3, 1, 7, tzinfo=o.BEIJING).timestamp() * 1000)
         self.tick()
@@ -101,6 +107,213 @@ class TestObserver(unittest.TestCase):
 
     def sample(self):
         return self.watch.publish(self.now)
+
+    def continuous(self, **kwargs):
+        self.plan = replace(self.plan, last_day=None, **kwargs)
+        self.enterContext(patch.object(o, "PLAN", self.plan))
+        self.c["expiry"] = self.now // 1000 + 30 * 86400
+        self.sender_expiry.write_text(str(self.c["expiry"]), encoding="ascii")
+        self.watch = o.Observer(self.main.parent, self.status, self.history, lambda: self.reader)
+
+    def migrate(self):
+        jobs = [
+            dict(
+                date=d,
+                kind="manual",
+                state="accepted",
+                createdMs=self.now - 10000,
+                updatedMs=self.now - 5000,
+                receiptVerified=False,
+                legacy=True,
+            )
+            for d in ("2032-02-23", "2032-02-24")
+        ]
+        self.history.write_text(json.dumps(jobs), encoding="ascii")
+        return jobs
+
+    def test_continuous_starts_on_first_day_and_keeps_heartbeat(self):
+        self.continuous(manual=False)
+        self.now += 1799000
+        self.tick()
+        sample = self.sample()
+        self.assertTrue(sample["continuous"] and sample["scheduled"])
+        self.assertFalse(sample["manual"])
+        self.assertFalse(sample["jobs"])
+        self.assertFalse(active(sample))
+        self.now += 1000
+        self.assertEqual(active(self.sample()), {("missed", self.day)})
+        self.now += 2 * 86400000
+        self.assertIn(("worker", None), active(self.sample()))
+        self.tick()
+        self.assertNotIn(("worker", None), active(self.sample()))
+
+    def test_continuous_skips_dates_before_activation(self):
+        self.continuous(first_day=date(2032, 3, 1))
+        self.now += 1800000
+        self.tick()
+        self.assertFalse(self.sample()["jobs"])
+        self.now += 86400000
+        self.tick()
+        self.assertEqual(active(self.sample()), {("missed", "2032-03-01")})
+
+    def test_rolling_limit_removes_old_misses_and_retains_migrated_jobs(self):
+        self.continuous(first_day=date(2030, 1, 1))
+        self.migrate()
+        self.now += 1800000
+        self.tick()
+        for _ in range(3):
+            v = self.sample()
+            missed = {j["date"] for j in v["jobs"] if j["state"] == "missed"}
+            today = datetime.fromtimestamp(self.now / 1000, o.BEIJING).date()
+            self.assertEqual(missed, {str(today - timedelta(days=d)) for d in range(1, 91)})
+            self.assertEqual(len(v["jobs"]), 92)
+            self.assertEqual({d for code, d in active(v) if code == "missed"}, missed)
+            self.now += 86400000
+            self.tick()
+
+    def test_long_fixed_plan_uses_same_rolling_limit_without_continuous_fields(self):
+        first_day = date(2030, 1, 1)
+        self.enterContext(patch.object(o, "PLAN", replace(self.plan, first_day=first_day)))
+        self.now += 1800000
+        self.tick()
+        v = self.sample()
+        self.assertEqual(len(v["jobs"]), 90)
+        self.assertNotIn(str(first_day), self.watch.windows)
+        self.assertNotIn("continuous", v)
+        self.assertNotIn("tokenExpiryMs", v)
+        self.assertNotIn(("renewal", None), active(v))
+
+    def test_both_expiries_rotate_in_place_without_restart(self):
+        self.continuous()
+        self.watch = o.Observer(self.main.parent, self.status, self.history)
+        first = self.c | {"expiry": (self.now + o.RENEWAL_MS) // 1000}
+        second = self.c | {"token": "fixture-next"}
+        with patch.object(o, "credentials", side_effect=[first, second, second]) as load, patch.object(
+            o.Reader, "get", side_effect=[self.profile, self.group] * 3
+        ):
+            v = self.sample()
+            self.assertEqual(v["tokenExpiryMs"], self.now + o.RENEWAL_MS)
+            self.assertEqual(active(v), {("renewal", None)})
+            self.now += 30000
+            sender = self.now // 1000 + 60
+            self.sender_expiry.write_text(str(sender), encoding="ascii")
+            v2 = self.sample()
+            self.assertEqual(v2["tokenExpiryMs"], sender * 1000)
+            self.assertEqual(v2["alerts"], v["alerts"])
+            self.sender_expiry.write_text(str(second["expiry"]), encoding="ascii")
+            self.now += 30000
+            v3 = self.sample()
+            self.assertFalse(active(v3))
+            self.assertEqual(v3["alerts"][0]["recoveredMs"], self.now)
+            self.assertEqual(load.call_count, 3)
+            self.assertNotIn("fixture-next", self.status.read_text("utf-8"))
+
+    def test_missing_corrupt_or_expired_sender_expiry_is_not_a_wechat_outage(self):
+        self.continuous()
+        self.sender_expiry.unlink()
+        for value in (None, "abc", "9" * 10, "1234567890\n", "0000000000"):
+            if value is not None:
+                self.sender_expiry.write_bytes(value.encode("ascii"))
+            sample = self.sample()
+            self.assertIsNone(sample["tokenExpiryMs"])
+            self.assertEqual(sample["wechat"], "online")
+            self.assertEqual(active(sample), {("renewal", None)})
+        self.sender_expiry.write_text(str(self.now // 1000), encoding="ascii")
+        v = self.sample()
+        self.assertEqual(v["tokenExpiryMs"], self.now)
+        self.assertEqual(v["wechat"], "online")
+        self.assertEqual(active(v), {("renewal", None)})
+
+    def test_expired_reader_is_unknown_and_does_not_touch_hub(self):
+        self.continuous()
+        self.c["expiry"] = self.now // 1000
+        with patch.object(self.reader, "get", side_effect=AssertionError("expired")):
+            v = self.sample()
+        self.assertEqual(v["tokenExpiryMs"], self.now)
+        self.assertEqual((v["wechat"], v["group"]), ("unknown", "unknown"))
+        self.assertEqual(active(v), {("probe", None), ("renewal", None)})
+
+    def test_rotating_credentials_cannot_switch_target_or_extend_authority(self):
+        self.continuous()
+        previous = self.sample()
+        other = self.c | {"thread": "other-fixture@chatroom"}
+        other["target"] = sha256((other["own"] + "\n" + other["thread"]).encode()).hexdigest()
+        for invalid in (other, self.c | {"expiry": self.now // 1000 + 32 * 86400}):
+            self.reader = o.Reader(invalid)
+            with patch.object(self.reader, "get", side_effect=AssertionError("untrusted")):
+                v = self.sample()
+            self.assertEqual(v["targetHash"], previous["targetHash"])
+            self.assertIsNone(v["tokenExpiryMs"])
+            self.assertEqual(v["wechat"], "unknown")
+            self.assertEqual(active(v), {("probe", None), ("renewal", None)})
+
+    def test_partial_probe_response_is_not_a_logout(self):
+        self.continuous()
+        self.profile.pop("connection")
+        v = self.sample()
+        self.assertEqual(v["wechat"], "unknown")
+        self.assertEqual(active(v), {("probe", None)})
+
+    def test_renewal_remains_visible_when_history_is_full(self):
+        self.continuous()
+        self.sender_expiry.unlink()
+        prior = self.sample()
+        issues = {("failed", str(date(2032, 1, 1) - timedelta(days=i))) for i in range(100)}
+        issues.add(("renewal", None))
+        alerts = o.incidents(prior, issues, self.now + 30000)
+        self.assertEqual(len(alerts), 100)
+        self.assertIn(prior["alerts"][0], alerts)
+
+    def test_unreadable_reader_survives_a_restart_without_reusing_credentials(self):
+        self.continuous()
+        self.insert("accepted")
+        previous = self.sample()
+        with patch.object(o, "credentials", side_effect=FileNotFoundError):
+            self.watch = o.Observer(self.main.parent, self.status, self.history)
+            v = self.sample()
+        self.assertEqual(v["jobs"], previous["jobs"])
+        self.assertEqual(v["wechat"], "unknown")
+        self.assertIsNone(v["tokenExpiryMs"])
+        self.assertEqual(active(v), {("probe", None), ("renewal", None)})
+        self.watch.reader_factory = lambda: self.reader
+        self.assertFalse(active(self.sample()))
+
+    def test_migration_keeps_history_and_active_alerts_on_same_day(self):
+        old = self.migrate()
+        self.insert("accepted")
+        prepare(self.manual)
+        for j in old:
+            self.insert("failed", path=self.manual, day=j["date"])
+        previous = self.sample()
+        self.assertEqual(len(previous["jobs"]), 5)
+        self.assertEqual(active(previous), {("failed", j["date"]) for j in old})
+        self.continuous()
+        self.now += 30000
+        v = self.sample()
+        self.assertEqual(v["jobs"], previous["jobs"])
+        self.assertEqual(v["alerts"], previous["alerts"])
+        self.assertEqual([j for j in v["jobs"] if j.get("legacy")], old)
+        self.history.unlink()
+        v = self.sample()
+        self.assertIn(("ledger", None), active(v))
+        self.assertEqual(v["jobs"], previous["jobs"])
+
+    def test_legacy_requires_two_pinned_manual_receipts_and_no_extra_fields(self):
+        self.continuous()
+        a, b = self.migrate()
+        for invalid in (
+            [a], [a, a], [a, b | {"kind": "scheduled"}], [a, b | {"state": "failed"}],
+            [a, b | {"legacy": False}], [a, b | {"text": "redact-me"}],
+        ):
+            self.history.write_text(json.dumps(invalid), encoding="ascii")
+            sample = self.sample()
+            self.assertIn(("ledger", None), active(sample))
+            self.assertFalse(sample["jobs"])
+            self.assertNotIn("redact-me", self.status.read_text("utf-8"))
+        self.migrate()
+        sample = self.sample()
+        self.assertFalse(active(sample))
+        self.assertEqual(sample["jobs"], [a, b])
 
     def test_projection_is_read_only_and_omits_private_fields(self):
         self.insert("accepted")
@@ -201,6 +414,7 @@ class TestObserver(unittest.TestCase):
         self.assertFalse(active(self.sample()))
 
     def test_window_after_leap_day_and_heartbeat_grace(self):
+        self.sample()
         self.assertEqual(self.watch.windows[self.day], self.now)
         self.now += 1799000
         self.tick()
@@ -218,7 +432,7 @@ class TestObserver(unittest.TestCase):
         self.assertEqual({j["date"] for j in v["jobs"]}, set(self.watch.windows))
 
     def test_disabled_schedule_never_invents_missed_jobs(self):
-        self.plan.scheduled = False
+        self.enterContext(patch.object(o, "PLAN", replace(self.plan, scheduled=False)))
         self.now += 1800000
         self.tick()
         v = self.sample()
@@ -290,7 +504,7 @@ class TestObserver(unittest.TestCase):
             res.headers.get_content_type.return_value = "application/json"
             res.length = 0
             res.read.side_effect = [json.dumps(x).encode() for x in (self.profile, self.group)]
-            self.watch.reader = o.Reader(self.c)
+            self.reader = o.Reader(self.c)
             self.assertFalse(self.sample()["alerts"])
             self.assertEqual(factory.call_count, 2)
             factory.assert_called_with("127.0.0.1", 6174, timeout=4)

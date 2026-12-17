@@ -1,5 +1,7 @@
 # Meta Muse 云电脑评估与巡检接入
 
+> 历史方案使用占位域名 `console.example.invalid` 和合成站点。新版部署请阅读 [长期运行手册](../cloud/README.md)。如需单独维护旧版，请在私有部署副本中配置 `worker/daily_worker.py`、`worker/report_reader.py` 和 `tools/muse_probe.py` 的目标域名，以及 `worker/daily_sender.py` 的站点映射。完成配置后再执行网络检查。
+
 ## 建议
 
 优先将 Agent-WeChat 和发送端放在一个受控常开 Linux 环境，让 Muse 独立定时核验结果。这样 Muse 不需要微信账号、群 ID、真实日报和数据平台管理员凭据。如果在 Muse 的虚拟机上同时运行两者，应先做不含经营信息的连续可用性验证，并接受同一故障可能让发送与巡检一起中断的风险。

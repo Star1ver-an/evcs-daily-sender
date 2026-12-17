@@ -49,6 +49,8 @@ class Bootstrap(unittest.TestCase):
         self.cli = self.enterContext(patch.object(ops, "wx", side_effect=self.command))
         self.private = self.root / "private"
         self.private.mkdir()
+        for child in ("monitor", "sender"):
+            (self.private / child).mkdir()
         self.grants = []
         self.revoked = []
         self.pages = [[], [self.group]]
@@ -99,7 +101,7 @@ class Bootstrap(unittest.TestCase):
         )
         self.assertEqual([c.args[1:] for c in chown.call_args_list], [(24362, 24362)] * 2)
         for i, name in enumerate(("reader", "binding"), 1):
-            path = self.private / (name + ".json")
+            path = self.private / ("monitor" if name == "reader" else "sender") / (name + ".json")
             record = json.loads(path.read_bytes())
             self.assertEqual(
                 record,
@@ -177,7 +179,7 @@ class Bootstrap(unittest.TestCase):
             with self.assertRaises(OSError):
                 ops.bind(self.plan)
         self.assertEqual(self.revoked, ["0", "1"])
-        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(list(self.private.rglob("*.json")), [])
 
     def test_online_login_is_idempotent(self):
         ops.login(self.plan)
@@ -199,6 +201,8 @@ class Bootstrap(unittest.TestCase):
         "requires Linux ownership changes in an isolated container",
     )
     def test_init_twice_permissions_and_owner_preserved(self):
+        for role in ("sender","monitor"):
+            (self.private/role).rmdir()
         self.private.chmod(0o700)
         ops.init()
         original = (self.private / "owner").read_bytes()

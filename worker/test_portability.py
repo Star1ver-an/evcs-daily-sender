@@ -45,8 +45,8 @@ class PortabilityTests(TestCase):
     def test_init_creates_only_locked_credentials_and_check_does_no_poll(self):
         status, text = self.init()
         self.assertEqual(status, 0, text)
-        self.assertIn("JIEDIAN_PRODUCTION_DAILY_AGENT_SHA256=" + digest(self.secret), text)
-        self.assertIn("JIEDIAN_PRODUCTION_DAILY_GROUP_SHA256=" + digest(ONLINE["ownUsername"] + "\n" + GROUP), text)
+        self.assertIn("EVCS_DAILY_AGENT_SHA256=" + digest(self.secret), text)
+        self.assertIn("EVCS_DAILY_GROUP_SHA256=" + digest(ONLINE["ownUsername"] + "\n" + GROUP), text)
         self.assertEqual(local_settings.unseal("worker.dpapi"), {"token": self.secret, "live": False})
         self.assertIs(local_settings.unseal("wechat.dpapi")["allow_daily_reports"], False)
         self.assertFalse((self.root / "outbox.sqlite").exists())

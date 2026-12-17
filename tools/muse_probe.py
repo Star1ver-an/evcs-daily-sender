@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies
 
 
-ENDPOINT = "https://evcs-data-console.hztgwm.com/daily-sender/v1"
+ENDPOINT = "https://console.example.invalid/daily-sender/v1"
 MARKER = ".evcs-daily-persistence-v1"
 BEIJING = timezone(timedelta(hours=8))
 

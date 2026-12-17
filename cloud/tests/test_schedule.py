@@ -15,7 +15,7 @@ class Tests(unittest.TestCase):
         self.enterContext(patch.object(t, "PLAN", replace(t.PLAN, scheduled=True)))
         self.now = datetime(2026, 12, 16, 7, 0, tzinfo=t.BEIJING)
         self.at = self.now
-        self.day = t.DAYS[0]
+        self.day = t.PLAN.days[0]
         self.dep = patch.object(t, "clock", side_effect=lambda: self.at)
         self.dep.start()
         self.addCleanup(self.dep.stop)
@@ -26,7 +26,7 @@ class Tests(unittest.TestCase):
         self.hub = t.TrialHub(
             dict(
                 token="fake-scope",
-                account="evcs-trial",
+                account="daily-lab",
                 thread="fake@chatroom",
                 own="trial-bot",
                 target=digest("trial-bot\nfake@chatroom"),
@@ -45,7 +45,7 @@ class Tests(unittest.TestCase):
     def request(self, path, **kw):
         if path == "":
             return dict(
-                id="evcs-trial",
+                id="daily-lab",
                 authenticated=self.online,
                 connection="online",
                 ownUsername="trial-bot",
@@ -65,7 +65,7 @@ class Tests(unittest.TestCase):
             if self.reply == "lost":
                 raise AgentWechatError()
         return dict(
-            accountId="evcs-trial", destination="fake@chatroom", state="accepted", id="fake-001"
+            accountId="daily-lab", destination="fake@chatroom", state="accepted", id="fake-001"
         )
 
     def test_dates(self):
@@ -98,7 +98,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(t.summary(self.db.db)["unconfirmed"], [str(self.day)])
         self.at += timedelta(days=2, minutes=10)
         self.assertEqual(t.summary(self.db.db)["phase"], "finished")
-        self.assertEqual(t.summary(self.db.db)["unconfirmed"], list(map(str, t.DAYS)))
+        self.assertEqual(t.summary(self.db.db)["unconfirmed"], list(map(str, t.PLAN.days)))
 
     def test_once(self):
         for i in range(2):
@@ -136,7 +136,7 @@ class Tests(unittest.TestCase):
 
     def test_wrong_date(self):
         with self.assertRaises(ValueError):
-            t.transmit(t.DAYS[1], self.hub, self.db)
+            t.transmit(t.PLAN.days[1], self.hub, self.db)
         self.assertFalse(self.sent)
 
     def test_missing(self):

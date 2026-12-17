@@ -88,6 +88,10 @@ def init():
         )
         write_new(owner, base64.b64encode(secrets.token_bytes(32)) + b"\n", HUB_UID)
     check_owner()
+    for role in ("sender", "monitor"):
+        ensure_dir(RUNTIME / "private" / role, 0, WORKER_UID, 0o710)
+    ensure_dir(RUNTIME / "notifications", 24363, 24363, 0o700)
+    ensure_dir(RUNTIME / "channel", 24363, 24363, 0o700)
     print("运行目录检查通过。请启动 docker compose up -d hub，再执行 login。")
 
 
@@ -238,15 +242,23 @@ def revoke(names):
 
 def bind(plan):
     private = RUNTIME / "private"
+    paths = {
+        "reader": private / "monitor" / "reader.json",
+        "binding": private / "sender" / "binding.json",
+    }
+    expiry = int(time.time()) + 30 * 86400 if plan.expiry is None else plan.expiry
     grants = [
         ("reader", ["--scopes", "read"]),
         ("binding", ["--scopes", "read", "--scopes", "send"]),
     ]
     require(
-        not any(os.path.lexists(private / f"{role}.json") for role, _ in grants),
+        not any(
+            os.path.lexists(private / f"{role}.json") or os.path.lexists(paths[role])
+            for role, _ in grants
+        ),
         "已有授权文件，拒绝覆盖。请先停用旧实例、核对并撤销原授权。",
     )
-    require(plan.expiry > time.time(), "计划授权已过期。")
+    require(expiry > time.time(), "计划授权已过期。")
     own, thread = resolve(plan)
     tail = thread.split("@")[0][-6:]
     print(
@@ -258,7 +270,7 @@ def bind(plan):
         "未确认绑定，未创建授权。",
     )
     require(
-        resolve(plan) == (own, thread) and plan.expiry > time.time(),
+        resolve(plan) == (own, thread) and expiry > time.time(),
         "确认期间身份或授权发生变化，请重新核对。",
     )
     record = dict(
@@ -266,7 +278,7 @@ def bind(plan):
         own=own,
         name=plan.room,
         thread=thread,
-        expiry=plan.expiry,
+        expiry=expiry,
         target=hashlib.sha256(f"{own}\n{thread}".encode()).hexdigest(),
     )
     created, names = [], []
@@ -283,7 +295,7 @@ def bind(plan):
                 plan.account,
                 *scopes,
                 "--expires-at",
-                str(plan.expiry),
+                str(expiry),
             )
             token = next(
                 (
@@ -294,7 +306,7 @@ def bind(plan):
                 None,
             )
             require(token and re.fullmatch(r"[!-~]{1,4096}", token), "签发响应异常。")
-            path = private / f"{role}.json"
+            path = paths[role]
             write_new(path, json.dumps(dict(record, token=token)).encode(), WORKER_UID)
             created.append(path)
     except BaseException:

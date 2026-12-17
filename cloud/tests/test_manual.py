@@ -53,7 +53,6 @@ def sample(day, stamp):
 class TestManual(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(m, "PLAN", replace(m.PLAN, manual=True, scheduled=True)))
-        self.enterContext(patch.object(m, "SLOTS", {d: m.cutoff(d) for d in m.PLAN.days}))
         self.enterContext(patch("socket.socket", side_effect=AssertionError("network forbidden")))
         self.enterContext(patch.object(socket, "SO_PEERCRED", 17, create=True))
         self.now = datetime(2026, 12, 15, 17, 0, tzinfo=m.BEIJING)
@@ -67,7 +66,7 @@ class TestManual(unittest.TestCase):
             )
         )
         self.cfg = dict(
-            account="evcs-trial",
+            account="daily-lab",
             name=m.ROOM,
             token="test",
             thread="test@chatroom",
@@ -77,7 +76,7 @@ class TestManual(unittest.TestCase):
         )
         self.hub = m.ManualHub(self.cfg)
         self.account = dict(
-            id="evcs-trial",
+            id="daily-lab",
             authenticated=True,
             connection="online",
             ownUsername="bot",
@@ -130,7 +129,7 @@ class TestManual(unittest.TestCase):
             raise m.AgentWechatError("simulated timeout")
         if state is None:
             return None
-        return dict(state=state, accountId="evcs-trial", destination="test@chatroom", id="abc")
+        return dict(state=state, accountId="daily-lab", destination="test@chatroom", id="abc")
 
     def line(self, **changes):
         return (json.dumps(self.payload | changes) + "\n").encode()

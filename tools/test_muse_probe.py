@@ -126,7 +126,7 @@ class ProbeTests(unittest.TestCase):
         self.open.assert_called_once()
         req = self.open.call_args.args[-1]
         self.assertEqual(req.get_method(), "POST")
-        self.assertEqual(req.full_url, "https://evcs-data-console.hztgwm.com/daily-sender/v1")
+        self.assertEqual(req.full_url, "https://console.example.invalid/daily-sender/v1")
         self.assertEqual(req.data, b"")
         self.assertFalse({"authorization", "proxy-authorization", "cookie"} & {k.lower() for k, _ in req.header_items()})
 

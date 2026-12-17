@@ -1,0 +1,5 @@
+# Explicit opt-in only. Requires /channel/notify.json. No host or published ports.
+services:
+  notify:
+    network_mode: bridge
+    command: ["/app/notify.py", "--external"]

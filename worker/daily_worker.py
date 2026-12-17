@@ -21,7 +21,7 @@ from agent_wechat import AgentWechatError
 from daily_sender import BEIJING, review
 from delivery import Journal, digest
 
-HOST = "evcs-data-console.hztgwm.com"
+HOST = "console.example.invalid"
 PATH = "/daily-sender/v1"
 MAX_RESPONSE = 65536
 CLOCK_SKEW_MS = 120_000

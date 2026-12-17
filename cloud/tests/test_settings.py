@@ -48,7 +48,7 @@ class Portable(unittest.TestCase):
             dict(extra=True),
             dict(stations=[]),
             dict(account="foo bar"),
-            dict(first_day=date(2020, 1, 1)),
+            dict(continuous=True),
             dict(first_day=date(2040, 1, 1)),
             dict(stations=self.cfg["stations"] * 2),
         ):

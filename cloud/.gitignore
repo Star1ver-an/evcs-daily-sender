@@ -15,3 +15,9 @@
 __pycache__/
 *.py[cod]
 .ruff_cache/
+# Exclude local integration changes and handoff archives.
+/platform/
+*.patch
+*.diff
+*.zip
+*.tar*

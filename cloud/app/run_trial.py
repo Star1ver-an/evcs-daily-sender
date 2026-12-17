@@ -1,4 +1,4 @@
-"""Time-limited reporting to one verified group. No arbitrary message input."""
+"""Scheduled reporting to one verified group. No arbitrary message input."""
 
 import fcntl
 import json
@@ -29,8 +29,7 @@ from delivery import ACTIVE, Journal, digest
 from settings import PLAN, cutoff
 from trial_source import TrialSourceError, read_snapshot
 
-DAYS = PLAN.days
-END = PLAN.end + timedelta(minutes=10)
+END = None if PLAN.continuous else PLAN.end + timedelta(minutes=10)
 ROOM = PLAN.room
 HOME = Path("/records")
 DB = HOME / "outbox.sqlite"
@@ -47,7 +46,7 @@ def clock():
 
 def slot(t):
     d = business_day(t)
-    return d if PLAN.scheduled and d in DAYS else None
+    return d if PLAN.scheduled and PLAN.covers(d) else None
 
 
 def checked(day):
@@ -69,7 +68,7 @@ class TrialHub(AgentWechat):
             config["name"] == ROOM
             and config["account"] == PLAN.account
             and type(config["expiry"]) is int
-            and config["expiry"] == PLAN.expiry
+            and PLAN.accepts_expiry(config["expiry"], clock())
         )
         super().__init__(
             config["token"],
@@ -79,6 +78,7 @@ class TrialHub(AgentWechat):
             group_name=ROOM,
         )
         ensure(config["target"] == self.binding_hash())
+        self.expiry = config["expiry"]
         self.permit = None
 
     def check_target(self):
@@ -115,6 +115,22 @@ class TrialHub(AgentWechat):
         return super().send_text(text, key, valid=valid)
 
 
+def unique(pairs):
+    value = dict(pairs)
+    ensure(len(pairs) == len(value))
+    return value
+
+
+def publish_expiry(expiry):
+    path = HOME / "sender-expiry"
+    if not path.is_file() or path.read_text() != str(expiry):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(dir=HOME, delete=False) as f:
+            f.write(str(expiry).encode("ascii"))
+        os.replace(f.name, path)
+
+
 def client():
     config = Path("/run/secrets/binding.json")
     st = config.lstat()
@@ -124,11 +140,11 @@ def client():
         and st.st_uid == 24362
         and stat.S_IMODE(st.st_mode) == 0o400
     )
-    return TrialHub(json.loads(config.read_bytes()))
+    return TrialHub(json.loads(config.read_bytes(), object_pairs_hook=unique))
 
 
 def transmit(day, hub, journal):
-    ensure(PLAN.scheduled and day in DAYS and slot(clock()) == day)
+    ensure(PLAN.scheduled and PLAN.covers(day) and slot(clock()) == day)
     key = key_for(day, hub.binding_hash())
     if journal.read(key):
         return journal.reconcile(hub, key)
@@ -145,7 +161,11 @@ def transmit(day, hub, journal):
 
     def valid():
         now = clock()
-        return slot(now) == day and abs(now.timestamp() * 1000 - asof) <= 90000
+        return (
+            now.timestamp() < hub.expiry
+            and slot(now) == day
+            and abs(now.timestamp() * 1000 - asof) <= 90000
+        )
 
     ensure(
         valid()
@@ -167,7 +187,7 @@ def transmit(day, hub, journal):
 
 def summary(db):
     rows = db.execute(
-        "SELECT business_key,status,receipt,updated FROM deliveries ORDER BY business_key"
+        "SELECT business_key,status,receipt,updated FROM deliveries ORDER BY business_key DESC LIMIT 100"
     ).fetchall()
     history = [
         dict(
@@ -182,19 +202,21 @@ def summary(db):
     ts = clock()
     pending = [
         str(d)
-        for d in DAYS
+        for d in PLAN.recent(ts.date())
         if PLAN.scheduled
         and ts >= cutoff(d)
         and not any(r["day"] == str(d) and r["receipt_confirmed"] for r in history)
     ]
     return dict(
         time=ts.isoformat(timespec="seconds"),
-        phase="finished" if ts >= END else "trial",
+        phase="continuous" if END is None else ("finished" if ts >= END else "trial"),
         last=datetime.fromtimestamp(last[0], BEIJING).isoformat(timespec="seconds")
         if last
         else None,
         last_state=last[1] if last else None,
-        worker_ok=bool(last and (ts >= END or 0 <= ts.timestamp() - last[0] < 185)),
+        worker_ok=bool(
+            last and ((END is not None and ts >= END) or 0 <= ts.timestamp() - last[0] < 185)
+        ),
         results=history,
         unconfirmed=pending,
         checks=db.execute("SELECT COUNT(*) FROM ticks").fetchone()[0],
@@ -203,7 +225,7 @@ def summary(db):
 
 def step(now, hub, journal, first):
     day = slot(now)
-    for old in DAYS:
+    for old in PLAN.recent(now.date()) if now.minute % 5 == 0 else ():
         key = key_for(old, hub.binding_hash())
         row = journal.read(key)
         if old != day and row and row[0] in ACTIVE and now.minute % 5 == 0:
@@ -223,7 +245,7 @@ def serve():
     stop = threading.Event()
     for sn in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sn, lambda *_: stop.set())
-    hub = client()
+    binding = None
     with (HOME / "trial.lock").open("a+b") as lock, closing(Journal(DB)) as j:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         db = j.db
@@ -232,12 +254,18 @@ def serve():
         first = True
         while not stop.is_set():
             now = clock()
-            if now >= END:
+            if END is not None and now >= END:
                 print(json.dumps(summary(db)), flush=True)
                 stop.wait()
                 break
             signal.alarm(85)
             try:
+                hub = client()
+                if binding is None:
+                    binding = hub.binding_hash()
+                ensure(binding == hub.binding_hash())
+                if PLAN.continuous:
+                    publish_expiry(hub.expiry)
                 result = step(now, hub, j, first)
             except TrialSourceError:
                 result = "platform_not_ready"
@@ -249,6 +277,10 @@ def serve():
                 result = "error"
             with db:
                 db.execute("INSERT INTO ticks VALUES(?,?)", (int(now.timestamp()), result))
+                if now.minute == 0:
+                    db.execute(
+                        "DELETE FROM ticks WHERE t < ?", (int(now.timestamp()) - 30 * 86400,)
+                    )
             if first or result != "waiting":
                 print(
                     json.dumps(dict(time=now.isoformat(timespec="seconds"), state=result)),

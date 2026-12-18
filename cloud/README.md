@@ -223,6 +223,16 @@ docker compose exec -T sender python -IB /app/run_trial.py status
 
 托管模式由 `EVCS_MANAGED_PLAN` 控制。`app/managed.py` 管理计划版本、每日时间、窗口、接收群、启用状态和截止日。保留原运行目录与账本，先在模拟环境验证计划保存、群绑定、历史记录和单群自检。启用时同步核对发送、确认桥与观察服务的配置。平台按计划版本提交保存操作，版本冲突需刷新重核。自检使用独立请求编号，按接收群核对结果，避免重复提交。涉及真实群的自检也会外发消息。
 
+### 可选：工作台微信专号扫码登录
+
+默认禁用。专号下线时，已登录的工作台管理员可在「运营日报 → 推送配置 → 微信推送」点击「扫码登录」，使用原专号扫码并在手机确认。账号稳定在线 30 秒后确认成功，再由监控核验群身份。不会替管理员保存草稿、切换接收对象、重启调度或发送自检。二维码只短时显示，请勿转发。
+
+独立 `login` 服务使用单独的 Unix 套接字和短期凭据。它只接受 `start`、`status`、`cancel`，不能传入账号、收件人、文本或命令。临时 PNG 在容器 `/tmp` 内存盘中读取后清除，不通过日志交付。一次最多等待 240 秒，5 分钟内最多发起 3 次，相邻请求至少间隔 15 秒。关闭窗口不会登出微信或撤销已经在手机完成的确认。
+
+上线需单独批准。对已按本目录标准布局绑定的 Linux 实例，在 `cloud` 目录用 Python 3.11+ 的管理员解释器运行 `python3 -IB ops/login_access.py issue`，核对后显式确认。它只为已绑定专号签发 30 天 `read` + `login`，不含 `admin` 或 `send`。微信 CLI 4.8.0 启动前会读取账号列表，单独 `login` 无法完成此步骤。专用授权独立于原读写授权，到期前用 `python3 -IB ops/login_access.py rotate` 并确认，原权限按期失效。分离部署的实例须先核对既有 `owner`、`monitor`、`sender` 挂载，不得复制生产凭据到源码目录，不得重新创建账号或重新绑定。
+
+只构建并启动 `docker compose --profile login build login` 和 `docker compose --profile login up -d --no-deps login`。镜像仅从固定 Hub 制品提取 CLI，不携带生产配置。`runtime/login-bridge` 属主 `24362:1000`、权限 `2750`，工作台只读挂载此目录至 `/run/evcs-wechat-login`；只允许 UID 1000 访问 `login.sock`。不要向工作台挂载微信令牌、Hub 数据或 Docker 套接字。停用时先禁用管理入口，停止 `login`，单独核销该账号的登录授权，不能清空会话和既有发送记录。
+
 ## 7　防重、巡检和异常处理
 
 定时和手动首发都使用 `evcs:daily:<营业日>:<绑定摘要>`。摘要由专号稳定身份和群会话 ID 计算。SQLite 使用唯一主键，正文 SHA-256 单独保存。提交前先写 `unconfirmed`，再以同一业务键作为 HTTP `Idempotency-Key` 提交至 `/v1/accounts/{account}/sends`。只有第一次成功占用该任务的进程可以提交。

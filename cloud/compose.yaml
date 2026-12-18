@@ -109,6 +109,40 @@ services:
       timeout: 8s
       retries: 3
 
+  # The login profile is opt-in. No owner credential, delivery ledger, or Docker socket.
+  login:
+    <<: *base
+    profiles: ["login"]
+    build:
+      context: .
+      dockerfile: ops/login.Dockerfile
+      network: none
+    user: "24362:24362"
+    environment:
+      EVCS_WECHAT_LOGIN: "1"
+    volumes:
+      - ./app:/app:ro
+      - *plan
+      - type: bind
+        source: ./runtime/private/monitor
+        target: /run/secrets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./runtime/private/login
+        target: /run/login
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./runtime/login-bridge
+        target: /bridge
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "python", "-IB", "-c", "import pathlib,sys; sys.exit(0 if pathlib.Path('/bridge/login.sock').is_socket() and pathlib.Path('/run/login/token').is_file() else 1)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+
   review:
     <<: *python
     profiles: ["cli"]
